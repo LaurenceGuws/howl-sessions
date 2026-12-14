@@ -1,7 +1,3 @@
 .zig-cache/
 zig-out/
 zig-pkg/
-.dart_tool/
-.fvm/
-build/
-/defered_hosts/howl-slint/target

@@ -37,3 +37,176 @@ in the maintained build/test graph.
 Before expanding the host, establish the current owner and interface for the
 behaviour being added. Tests establish particular behaviour, not architectural
 quality by themselves. Preserve clear names, small owners and one accepted path.
+
+
+## Restart around durable Sessions and a small Zig Server
+
+Recorded 10 November 2026 from Captain's design discussion. This replaces the
+active architecture described above, not the useful lessons in its history.
+
+**Reset:** Captain removed `mods/` and moved the hosts to `defered_hosts/`.
+Those hosts and Git history are references, not a reason to recreate the old
+module graph. The new product starts in `howl-server/` with `src/server.zig`,
+`src/client.zig`, `build.zig` and `build.zig.zon`. Keep control flow direct and
+small. Private helpers do not need sibling-package rights or new abstractions.
+
+**Language and ownership:** use Zig. Server composes Howl PTY and VT directly,
+not Instance. Server owns Sessions and terminal lifecycle. A client/embedder
+renders locally using Howl's terminal/rendering primitives; Server does not own
+fonts, rendering, a canvas layout or platform UI. The exact client VT and wire
+representation remains a design question below.
+
+**Session means persistent user configuration:** a Session is a named namespace
+of terminals and their remembered state, not a grid of instances on a canvas.
+Session configuration survives a resident restart. Terminals can remember their
+last CWD and an optional user label. Last-running-command discovery is not a v1
+requirement. Live process identity and status remain runtime facts, not promises
+that a process survives a resident restart.
+
+**Attachment:** v1 has one attached controller per terminal. It owns input and
+resize while attached; a second attachment must not silently steal control.
+Detach or network loss releases the attachment without destroying the terminal.
+The resident continues PTY/VT service without an attached or responsive client.
+
+**Recovery intent:** Captain's example is a safe fresh shell/readline at a CWD
+that still exists. Otherwise show the last-known state with recovery choices.
+Do not blindly replay commands or input, claim to restore process memory, or
+infer a safe shell from an untrusted terminal escape sequence alone. The exact
+safety evidence, persisted preview and recovery choices still need design.
+
+## Explore the transport before building the foundation
+
+**Product north star, in Captain's words:** "captain wants to sit in a van next
+to the river and use my iphone and a keyboard to work. how do we make it work."
+Evaluate the design as usable remote work: responsive interaction, phone sleep
+and reconnect, and costly mobile data. This is not a benchmark-only race.
+Captain clarified: "I want to win the domain. pragmatically". Judge actual user
+experience, capability and dependability, not smallness or line count alone.
+
+**Settled constraints:** TCP, binary messages, pragmatic source shape and bounded
+resources. Mobile data cost matters. iOS hosts cannot depend on background work;
+resident progress and terminal correctness cannot depend on a mobile client
+continuing to parse, answer queries or acknowledge output while suspended.
+
+Captain's framing was: "tcp, binary, pragmatic 'oh shit vt state is heavy, make
+it light over the wire' codec" and "vt is heavier on the wire than pty". Treat
+that as the design problem, not evidence that a particular codec has won.
+
+**Candidates, not decisions:** compare a compact PTY stream with client-side VT,
+VT state/update transport, and the minimum recovery state each needs. Server VT
+ownership, terminal replies, resize ordering, disconnect/reconnect and coherent
+client rendering need one explicit authority. Lazy VT history is an open
+question; do not assume either whole-history transfer or complete-history
+retention is required. Do not recreate the deleted client-render compatibility
+stack while exploring these alternatives.
+
+**Exploration scope:** update this record first, then use Comrade to challenge
+and compare concrete designs. Prototype only to answer a named question. No
+implementation foundation or deployment has been accepted by this exploration.
+Read TigerStyle and examine high-level work and ownership before micro-optimizing.
+Bound the exploration and record findings, rejected approaches and source shape.
+Use supported usage reporting to manage the remaining weekly budget; do not
+inspect proprietary provider implementation or authentication traffic.
+
+**If Howl VT needs a patch:** Captain explicitly requires a beta branch. Record
+its purpose and lifecycle; do not create worktrees or quietly move accepted Howl
+main. A proposal or experiment is not permission to release or deploy it.
+
+
+## Start with current text, history on demand, and a loopback first slice
+
+Recorded 11 November 2026 from Captain's follow-up.
+
+**Return experience:** current text must return after the phone disconnects or
+sleeps. Older history is fetched when needed, not transferred wholesale before
+control becomes useful. Reconnect need not restore a previously viewed image or
+send a scrollback full of historical image payloads. Images do not need durable
+long-term storage across a resident restart. These choices do not decide whether
+text previews or history survive a resident restart; durable Session configuration
+remains the existing commitment, not process or parser restoration.
+
+**Initial scope:** Captain approved trying the initial Server slice and a
+loopback-only route. Existing hosts do not need updating. No externally reachable
+listener, host rollout or deployment is approved by this step. The first code
+proves a direct PTY/VT lifetime and bounded headless service without depending on
+a client. It does not yet implement a listener, attachment, input, persistence,
+a current-view codec or a new client.
+
+**Still open:** compact visible-state delivery and continuous normalized drawing
+remain alternatives. Current text and on-demand history are user outcomes, not a
+selection of a wire representation. Do not infer that repaint followed by raw
+PTY continuation became valid, or expand the checkpoint beta automatically.
+
+
+## Baseline fidelity and a development-only transport
+
+Recorded 11 November 2026 from Captain's numbered answers to
+`MORNING-DECISION-BRIEF.md` in the `design-first-20261110` workstream.
+
+**1. Cold return:** the original question was whether current view and usable
+control come first, with old history only when requested. Captain answered
+"sounds fine". This accepts that return experience, not a choice of A, B or C.
+It reinforces current text first and history on demand above.
+
+**2. Fidelity is baseline:** Captain said "everything besides
+graphics/notifications/clipboard are baseline", including foreground,
+background, Unicode, ASCII and styles such as underline style and bold.
+Those examples do not narrow the promise to the tiny presentation subset in
+the measurements. Preserve the other terminal/display semantics required by
+that baseline; do not silently discard unsupported state or claim full
+coverage from the existing proofs.
+
+Captain permits ASCII-only as a possible first implementation step, following
+the earlier direct-local optimization sequence: first make ASCII fast, then
+widen covered state. That is optional staging, not a decision to reduce the
+baseline permanently or to choose the ASCII-only route now. The canonical
+server VT retains its full semantics while a transport slice is qualified.
+Graphics, notifications and clipboard are outside this initial fidelity
+baseline; this does not remove them from the eventual product.
+
+**3. Operating conditions and security:** Captain expects more than one codec
+operating mode may be needed. Loopback-like links favor throughput and latency
+over data volume; phone mobile data needs constrained bandwidth optimization.
+Runtime wire calibration is a likely future need, not an accepted adaptive
+mechanism or permission to build one immediately. Captain also called doing
+none of that the simplest route and concluded: "for the time being treat it
+like a dev server". Keep that immediate scope separate from the longer-term
+performance direction; the mode policy, bounds and calibration method remain
+open.
+
+Device flow or PKCE over TLS, possibly using cloudflared, were possibilities,
+not a selected authentication or deployment design. Captain expressed doubt
+about wanting cloudflared. No secure-route candidate was selected by this answer.
+The previously accepted loopback-only scope remains in force: do not infer
+permission for an externally reachable plain TCP listener, host rollout,
+deployment or security-setting changes from "dev server".
+
+**What this decides:** richer non-graphics fidelity is now the baseline for
+judging the candidates. Existing A/C measurements cover only a limited text
+subset; the B checkpoint proof also excludes required state. Their old rankings
+remain narrow evidence, not a full-baseline winner. A, B and C remain design
+candidates. This decision record does not authorize additional implementation,
+dynamic codec switching, automatic calibration or expansion of the VT beta.
+
+## December clean foundation and server-first direction
+
+Recorded 14 December 2026 following Captain's successor intake.
+
+Captain wants a pragmatic, idiomatic foundation and a deliberate investment in
+Server design, network optimization for terminal payloads, and runtime footprint
+around the network. The iPhone update made sideloading impractical without paying;
+no iOS development route is a prerequisite now. Start with the simple happy path
+rather than resurrecting a host matrix.
+
+The clean checkout retires the November implementation and all deferred host,
+packaging and CI roots. Preserve Git history, the prior decision log and the
+verified December 12 unpublished source recovery record. The temporary retirement
+shelf is not maintained product source. No runtime is installed or changed.
+
+Retain the enduring PTY/VT boundary, TCP/binary direction, single-controller
+intent, detached progress and current-view-first return experience. The candidate
+single-writer readiness loop, Linux reference client and proposed payload
+comparison in README.md are starting hypotheses, not accepted protocol choices.
+No new wire compatibility, compression policy, storage engine, deployment or
+external access design is selected. Establish exact current core pins and prove
+the happy path before expanding.

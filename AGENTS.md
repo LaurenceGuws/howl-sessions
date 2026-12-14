@@ -1,52 +1,46 @@
-# Howl Sessions Agent Contract
+# Howl Sessions
 
-Howl Sessions is the product composition above Howl's terminal primitives.
-It owns Server -> Sessions -> Instances orchestration and application hosts.
-Howl retains VT, PTY, Instance, Text, Render, and direct local hosts.
+Read README.md for the current product direction and decisionlog.md for accepted
+and historical decisions. Old source is reference material in Git, not a
+compatibility obligation. Do not restore retired hosts or package graphs.
 
-## Ownership
+## Authority
 
-- A local Instance works without Server, a network endpoint, or a Session.
-- Server and Session own identity, orchestration and attachment, never terminal
-  semantics, authoritative geometry, rendering, or platform UI.
-- Client packages own bounded transport and cancellation, not server state.
-- A host may compose local Instances, remote Sessions, or both. Flutter and Odin
-  must not import Server merely to use a local Instance.
-- The module that owns an operation owns its foreign interface. Hosts own
-  presentation, scheduling, settings and application lifecycle.
-- One terminal attachment has one dedicated Instance connection. Slow or
-  disconnected observers cannot slow canonical terminal service.
-- All retained queues, processes, buffers, borrowed lifetimes and wire messages
-  have explicit bounds, errors and cleanup proofs.
+- Howl Sessions owns the resident, named Sessions, terminal lifetime, attachment,
+  persistence policy and transport. Compose Howl PTY and VT directly.
+- Howl PTY owns process/descriptor mechanics; Howl VT owns terminal semantics,
+  input encoding, replies and canonical state. No Session or network policy in
+  either. Local Howl remains independent. Do not patch Howl main for Sessions.
+- The client owns presentation and local interaction. No client or network
+  readiness can delay canonical PTY/VT progress. One controller per terminal;
+  loss of attachment never implies process destruction.
+- The first proof is Linux and loopback only. iOS and other application hosts,
+  external listeners, authentication/deployment and durable recovery are not
+  prerequisites for it. Do not change installed services or host configuration.
 
-## Versions and releases
+## Engineering
 
-Each externally consumable module, protocol and host owns an independent
-version, dependency contract, test gate and releasable artifact. Private helper
-files do not get ceremonial versions. Wire/ABI versions are distinct from
-package versions. VERSION and snapshot.json identify a tested combination,
-never force a child to move in lockstep.
+Use the exact tracked Zig from PATH. Favor direct, idiomatic Zig, explicit
+ownership, finite resource budgets, typed failures and precise cleanup. One
+implementation path; no generic framework, compatibility lane or speculative
+package split. Bound work per ready owner as well as retained bytes and counts.
+No periodic polling or idle work without a concrete requirement. Measure both
+network efficiency and the runtime cost of producing and consuming it.
 
-Core dependencies are immutable published package URLs with exact Zig hashes.
-Never restore implicit paths into an adjacent Howl checkout. Hosts that need
-foreign bindings obtain them from the same pinned packages.
+Keep transport outside VT. Do not serialize native structs, retain VT borrows
+across mutation or socket I/O, or make a slow peer an unbounded memory owner.
+Prove hostile framing, cancellation, stale identity, partial I/O, fairness,
+allocation failure and cleanup as the corresponding capability is introduced.
+Prototype only a named question; scratch belongs to the active Workstream.
 
-## Engineering and Git
+Accepted core dependencies must be immutable published packages with exact Zig
+hashes. A source-only comparison must pin its exact source outside the accepted
+build and must not edit another owner's checkout or package cache. Create
+independent package/version boundaries when they buy actual consumption, not
+for private helpers. When code exists, maintain one root check/test graph and
+Git-owned zig-audit gate. Do not weaken coverage for convenience.
 
-Use the exact tracked Zig from PATH; check .zigversion. Favor Foot-like
-directness and TigerBeetle-style correctness: explicit ownership, stable types,
-exact failure handling and evidence-backed changes. No speculative managers
-or duplicated representations. Start with the checked-in original hosts as
-behavior references, not sources to keep in parallel indefinitely.
-
-`main` is accepted integration. Preserve unrelated changes. Do not make
-branches or worktrees without Captain's approval. Before committing, run the
-affected package tests, root test/check and audit gates, formatting and
-`git diff --check`. An audit-tool failure is a blocker, not a green check.
-The workspace check runs child compilation/tests plus the one root Git-owned
-zig-audit; standalone package audits run only when the package is a Git root.
-
-## Decision rationale
-
-Read [decisionlog.md](decisionlog.md) for Captain's repository and product-boundary
-decisions before proposing structural changes.
+Work on main, preserve unrelated edits, no worktrees or branches without Captain
+approval. Commit and push coherent accepted checkpoints; verify the remote ref.
+Format Zig, run applicable tests/check/audit, and git diff --check before
+checkpointing. Do not call a documentation-only reset a compiled release.
