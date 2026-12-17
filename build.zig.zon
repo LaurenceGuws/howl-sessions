@@ -25,6 +25,10 @@
         "build.zig",
         "build.zig.zon",
         ".zig-audit.json",
-        "src",
+        "cmd",
+        "server",
+        "hosts",
+        "protocol",
+        "transport",
     },
 }

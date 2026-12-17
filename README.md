@@ -15,14 +15,14 @@ The local Linux terminal uses published Howl PTY `0.1.7-dev.1` and Howl VT
 zig build check test
 ```
 
-`src/Terminal.zig` owns the child PTY and canonical VT. It completes only after
+`server/Terminal.zig` owns the child PTY and canonical VT. It completes only after
 child exit and output drain. It keeps reading during reply backpressure and
 accounts for writes the master did not accept at hangup. SIGCHLD wakes the
 loop; only the PTY observes and reaps the child. Local input is a single
 4 KiB slot, ordered between older and newer VT replies. Resize prepares the
 VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 
-`src/Server.zig` takes an explicit IPv4 bind endpoint. Its single-peer
+`server/Server.zig` takes an explicit IPv4 bind endpoint. Its single-peer
 integration test uses an ephemeral `127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
 The first peer disconnects, local input advances the detached child, and a
 new TCP connection sees the newer row and the same child PID. The test admits
@@ -39,7 +39,7 @@ accepted as config data; the foreground command refuses them until peer
 authentication is implemented. The Lua
 VM exposes no standard libraries or host I/O to config, is budgeted, and
 closes before bind. The published lua-mod dependency owns protected execution,
-budgets, and typed table iteration; src/Config.zig owns the Sessions schema.
+budgets, and typed table iteration; server/Config.zig owns the Sessions schema.
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
@@ -100,6 +100,18 @@ separate verified recovery record. See decisionlog.md for prior decisions.
 Howl's local application is independent. Howl Sessions does not own VT parsing,
 fonts, rendering, a local desktop or process primitives. It owns when terminals
 are created, attached, detached, serviced, recovered and destroyed.
+
+## Source owners
+
+- server/ owns the PTY, canonical VT, config, attachments and foreground lifetime.
+- hosts/linux/ owns local stdin, display and the network client.
+- protocol/ owns wire values and their validation, without PTY, Lua or host imports.
+- transport/ owns shared Linux TCP and deadline primitives.
+- cmd/ composes the public server and host entry points in one executable.
+
+The Linux host's build module imports only the protocol and TCP primitives. It
+cannot import the server, PTY or VT by module name. The server has no Linux-host
+import. There are no placeholder platform roots.
 
 ## First design to challenge
 

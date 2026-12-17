@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const terminal = b.createModule(.{
-        .root_source_file = b.path("src/Terminal.zig"),
+        .root_source_file = b.path("server/Terminal.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
@@ -26,14 +26,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).module("lua");
-    const config = b.createModule(.{ .root_source_file = b.path("src/Config.zig"), .target = target, .optimize = optimize });
+    const config = b.createModule(.{ .root_source_file = b.path("server/Config.zig"), .target = target, .optimize = optimize });
     config.addImport("lua_mod", lua);
     const config_tests = b.addTest(.{ .name = "session-config", .root_module = config });
-    const tcp = b.createModule(.{ .root_source_file = b.path("src/Tcp.zig"), .target = target, .optimize = optimize });
-    const wire = b.createModule(.{ .root_source_file = b.path("src/Wire.zig"), .target = target, .optimize = optimize });
+    const tcp = b.createModule(.{ .root_source_file = b.path("transport/Tcp.zig"), .target = target, .optimize = optimize });
+    const wire = b.createModule(.{ .root_source_file = b.path("protocol/Wire.zig"), .target = target, .optimize = optimize });
     const wire_tests = b.addTest(.{ .name = "session-wire", .root_module = wire });
     const server = b.createModule(.{
-        .root_source_file = b.path("src/Server.zig"),
+        .root_source_file = b.path("server/Server.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
@@ -44,10 +44,31 @@ pub fn build(b: *std.Build) void {
     server.addImport("session_config", config);
     const server_tests = b.addTest(.{ .name = "session-server", .root_module = server });
 
+    // The foreground server and the Linux host only meet in the CLI
+    // composition root; the host has no imports for PTY/VT or server state.
+    const foreground_server = b.createModule(.{
+        .root_source_file = b.path("server/Foreground.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    foreground_server.addImport("session_terminal", terminal);
+    foreground_server.addImport("session_server", server);
+    foreground_server.addImport("session_config", config);
+
+    const linux_host = b.createModule(.{
+        .root_source_file = b.path("hosts/linux/Attach.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    linux_host.addImport("session_tcp", tcp);
+    linux_host.addImport("session_wire", wire);
+
     const cli = b.addExecutable(.{
         .name = "howl-session",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path("cmd/main.zig"),
             .target = target,
             .optimize = optimize,
             .single_threaded = true,
@@ -57,11 +78,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).module("cli"));
-    cli.root_module.addImport("session_terminal", terminal);
-    cli.root_module.addImport("session_tcp", tcp);
-    cli.root_module.addImport("session_wire", wire);
-    cli.root_module.addImport("session_server", server);
-    cli.root_module.addImport("session_config", config);
+    cli.root_module.addImport("session_foreground", foreground_server);
+    cli.root_module.addImport("session_linux_host", linux_host);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const manifest = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
         .gpa = b.allocator,
