@@ -3,8 +3,9 @@ const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
 const Foreground = @import("Foreground.zig");
+const Client = @import("Client.zig");
 
-const Action = enum { completion, serve };
+const Action = enum { attach, completion, serve };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -25,6 +26,16 @@ const root: G.Command = .{
             .description = "Startup Lua config path",
         }},
         .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
+    }, .{
+        .name = "attach",
+        .description = "Read one snapshot from a running Sessions server",
+        .action = .attach,
+        .help_standalone = true,
+        .delimiter = .forbidden,
+        .arguments = &.{
+            .{ .name = "IPV4", .description = "Numeric IPv4 address" },
+            .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
+        },
     }, .{
         .name = "completion",
         .description = "Generate a sourceable shell completion script",
@@ -70,19 +81,28 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
+                .attach => attach(call.argument(0).?.text, call.argument(1).?.unsigned, writer) catch |err| {
+                    const message = switch (err) {
+                        error.InvalidPort => "port must be 1 through 65535",
+                        error.InvalidAddress => "use a numeric IPv4 address",
+                        error.AttachTimedOut => "server did not complete the attach handshake in time",
+                        else => @errorName(err),
+                    };
+                    try reportError(init, "attach", message);
+                    return switch (err) {
+                        error.InvalidPort, error.InvalidAddress => 2,
+                        else => 1,
+                    };
+                },
                 .serve => {
                     const config = call.option("config").?.text;
                     return Foreground.serve(init, config, call.forwarded, writer) catch |err| {
-                        const err_file = std.Io.File.stderr();
-                        var buffer: [1024]u8 = undefined;
-                        var stderr = err_file.writer(init.io, &buffer);
                         const message = switch (err) {
                             error.AbsoluteProgramRequired => "provide an absolute program path after --",
                             error.ExternalBindRequiresPeerAuthentication => "non-loopback listening requires peer authentication",
                             else => @errorName(err),
                         };
-                        try stderr.interface.print("howl-session serve: {s}\n", .{message});
-                        try stderr.interface.flush();
+                        try reportError(init, "serve", message);
                         return switch (err) {
                             error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication => 2,
                             else => 1,
@@ -109,6 +129,22 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try writer.flush();
     return 0;
+}
+
+fn attach(host: []const u8, port: u64, out: *std.Io.Writer) !void {
+    if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
+    const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
+    const snapshot = try Client.attach(endpoint, 3000);
+    try out.print("attachment {d} revision {d}\n{s}\n", .{
+        snapshot.attachment, snapshot.revision, std.mem.trimEnd(u8, &snapshot.row, " "),
+    });
+}
+
+fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(init.io, &buffer);
+    try stderr.interface.print("howl-session {s}: {s}\n", .{ action, message });
+    try stderr.interface.flush();
 }
 
 noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cli.Binding, writer: *std.Io.Writer) !bool {

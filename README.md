@@ -26,7 +26,7 @@ VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 integration test uses an ephemeral `127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
 The first peer disconnects, local input advances the detached child, and a
 new TCP connection sees the newer row and the same child PID. The test admits
-no network input and chooses no product wire format. There is no installed
+no terminal input and does not select a full-view wire encoding. There is no installed
 resident, external listener, standalone client, release or deployment.
 
 The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
@@ -49,8 +49,15 @@ It exposes help, version, grammar discovery and shell completion, plus:
 
 The command prints its actual endpoint and runs a single child in the
 foreground. It exits with the child's status after draining output.
-SIGINT/SIGTERM close the listener and release the child. A connection gets
-only the current one-row development snapshot; no peer input is accepted.
+SIGINT/SIGTERM close the listener and release the child. A separate command
+can read one development snapshot from the printed endpoint:
+
+    zig-out/bin/howl-session attach 127.0.0.1 4712
+
+The versioned handshake must finish before any snapshot is sent. The reply
+contains a new attachment ID, the terminal revision, and one printable ASCII
+row. Attach is read-only and exits after the snapshot. It is not authentication
+and does not grant input or resize rights.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.

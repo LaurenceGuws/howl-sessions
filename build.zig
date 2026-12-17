@@ -29,6 +29,8 @@ pub fn build(b: *std.Build) void {
     const config = b.createModule(.{ .root_source_file = b.path("src/Config.zig"), .target = target, .optimize = optimize });
     config.addImport("lua_mod", lua);
     const config_tests = b.addTest(.{ .name = "session-config", .root_module = config });
+    const tcp = b.createModule(.{ .root_source_file = b.path("src/Tcp.zig"), .target = target, .optimize = optimize });
+    const wire = b.createModule(.{ .root_source_file = b.path("src/Wire.zig"), .target = target, .optimize = optimize });
     const server = b.createModule(.{
         .root_source_file = b.path("src/Server.zig"),
         .target = target,
@@ -36,6 +38,8 @@ pub fn build(b: *std.Build) void {
         .single_threaded = true,
     });
     server.addImport("session_terminal", terminal);
+    server.addImport("session_tcp", tcp);
+    server.addImport("session_wire", wire);
     server.addImport("session_config", config);
     const server_tests = b.addTest(.{ .name = "session-server", .root_module = server });
 
@@ -53,6 +57,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).module("cli"));
     cli.root_module.addImport("session_terminal", terminal);
+    cli.root_module.addImport("session_tcp", tcp);
+    cli.root_module.addImport("session_wire", wire);
     cli.root_module.addImport("session_server", server);
     cli.root_module.addImport("session_config", config);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
@@ -87,6 +93,7 @@ pub fn build(b: *std.Build) void {
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },
         .{ &.{"--version"}, manifest.version },
+        .{ &.{ "attach", "--help" }, "IPV4" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
         .{ &.{ "completion", "bash" }, "howl-session" },
         .{ &.{ "completion", "fish" }, "howl-session" },

@@ -1,17 +1,21 @@
 //! Single-terminal TCP server for the reconnect qualification. The peer only borrows a terminal:
-//! connecting takes one owned ASCII row snapshot, not a product wire contract.
+//! an explicit attach request gets one owned, bounded ASCII snapshot.
 const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
 const Terminal = @import("session_terminal");
 const Config = @import("session_config");
 
-const row_bytes = 32;
-const Frame = [8 + row_bytes]u8;
+const Tcp = @import("session_tcp");
+const Wire = @import("session_wire");
+const handshake_ms = 3000;
 
 const Peer = struct {
     fd: linux.fd_t,
-    frame: Frame,
+    deadline: Tcp.Deadline,
+    request: [Wire.attach.len]u8 = undefined,
+    received: usize = 0,
+    frame: ?Wire.Frame = null,
     sent: usize = 0,
 };
 
@@ -20,6 +24,7 @@ wake: Terminal.ChildWake,
 listener: linux.fd_t,
 address: linux.sockaddr.in,
 peer: ?Peer = null,
+last_attachment: u64 = 0,
 
 /// Binds an explicit IPv4 address and port for a preexisting terminal.
 /// Port zero asks the OS to choose a free port.
@@ -27,7 +32,7 @@ pub fn init(terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
     const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
     const listener: linux.fd_t = @intCast(opened);
-    errdefer close(listener);
+    errdefer Tcp.close(listener);
     var address: linux.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, bind_address.port),
         .addr = @bitCast(bind_address.bytes),
@@ -47,7 +52,7 @@ pub fn init(terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
 /// Releases the sockets and wake source, never the terminal.
 pub fn deinit(self: *Server) void {
     self.detach();
-    close(self.listener);
+    Tcp.close(self.listener);
     self.wake.deinit();
     self.* = undefined;
 }
@@ -62,6 +67,15 @@ pub fn endpoint(self: *const Server) std.Io.net.Ip4Address {
 
 /// One bounded readiness turn. Terminal work does not require a socket event.
 pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
+    var wait_ms = timeout_ms;
+    if (self.peer) |peer| if (peer.frame == null) {
+        const remaining = try peer.deadline.remaining();
+        if (remaining == 0) {
+            self.detach();
+        } else {
+            wait_ms = if (wait_ms < 0) remaining else @min(wait_ms, remaining);
+        }
+    };
     var fds = [_]linux.pollfd{
         try self.terminal.pollMaster(),
         .{ .fd = self.wake.fd, .events = linux.POLL.IN },
@@ -71,9 +85,9 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     };
     if (self.peer) |peer| fds[3] = .{
         .fd = peer.fd,
-        .events = linux.POLL.IN | (if (peer.sent != peer.frame.len) @as(i16, linux.POLL.OUT) else 0),
+        .events = linux.POLL.IN | (if (peer.frame != null and peer.sent != @sizeOf(Wire.Frame)) @as(i16, linux.POLL.OUT) else 0),
     };
-    switch (linux.errno(linux.poll(&fds, fds.len, timeout_ms))) {
+    switch (linux.errno(linux.poll(&fds, fds.len, wait_ms))) {
         .SUCCESS => {},
         .INTR => return .more,
         else => return error.PollFailed,
@@ -84,6 +98,9 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         return error.ShutdownDescriptorFailed;
     try self.wake.service(self.terminal, fds[1].revents);
     try self.terminal.serviceMaster(fds[0].revents);
+    if (self.peer) |peer| if (peer.frame == null and try peer.deadline.remaining() == 0) {
+        self.detach();
+    };
     self.servicePeer(fds[3].revents);
 
     const listening = fds[2].revents;
@@ -102,20 +119,27 @@ fn accept(self: *Server) !void {
     }
     const fd: linux.fd_t = @intCast(result);
     if (self.peer != null) {
-        close(fd);
+        Tcp.close(fd);
         return;
     }
+    errdefer Tcp.close(fd);
+    self.peer = .{ .fd = fd, .deadline = try Tcp.Deadline.start(handshake_ms) };
+}
 
-    // Copy a coherent cut before returning to mutate the terminal again.
+fn snapshot(self: *Server) ?Wire.Frame {
+    self.last_attachment = std.math.add(u64, self.last_attachment, 1) catch return null;
     const observation = self.terminal.observation();
     const view = observation.semanticView(0);
-    var frame: Frame = @splat(' ');
-    std.mem.writeInt(u64, frame[0..8], observation.semanticSequence(), .big);
-    for (0..@min(row_bytes, view.cols)) |index| {
+    var row: [Wire.row_bytes]u8 = @splat(' ');
+    for (0..@min(row.len, view.cols)) |index| {
         const scalar = view.cellAt(0, @intCast(index));
-        frame[8 + index] = if (scalar == 0) ' ' else if (scalar >= 32 and scalar <= 126) @intCast(scalar) else '?';
+        row[index] = if (scalar == 0) ' ' else if (scalar >= 32 and scalar <= 126) @intCast(scalar) else '?';
     }
-    self.peer = .{ .fd = fd, .frame = frame };
+    return (Wire.Snapshot{
+        .attachment = self.last_attachment,
+        .revision = observation.semanticSequence(),
+        .row = row,
+    }).encode();
 }
 
 fn servicePeer(self: *Server, ready: i16) void {
@@ -125,19 +149,39 @@ fn servicePeer(self: *Server, ready: i16) void {
         return;
     }
     if (ready & linux.POLL.IN != 0) {
-        var byte: [1]u8 = undefined;
-        const received = linux.recvfrom(peer.fd, &byte, byte.len, 0, null, null);
+        var unexpected: [1]u8 = undefined;
+        const awaiting = peer.frame == null;
+        const buffer = if (awaiting) peer.request[peer.received..] else &unexpected;
+        const received = linux.recvfrom(peer.fd, buffer.ptr, buffer.len, 0, null, null);
         switch (linux.errno(received)) {
             .AGAIN, .INTR => {},
-            // EOF or an unexpected byte. This proof admits no peer input.
+            .SUCCESS => {
+                if (received == 0 or !awaiting) {
+                    self.detach();
+                    return;
+                }
+                peer.received += received;
+                if (!std.mem.eql(u8, peer.request[0..peer.received], Wire.attach[0..peer.received])) {
+                    self.detach();
+                    return;
+                }
+                if (peer.received == Wire.attach.len) {
+                    peer.frame = self.snapshot() orelse {
+                        self.detach();
+                        return;
+                    };
+                }
+            },
             else => {
                 self.detach();
                 return;
             },
         }
     }
-    if (ready & linux.POLL.OUT == 0 or peer.sent == peer.frame.len) return;
-    const remaining = peer.frame[peer.sent..];
+    if (ready & linux.POLL.OUT == 0) return;
+    const frame = if (peer.frame) |*frame| frame else return;
+    if (peer.sent == frame.len) return;
+    const remaining = frame[peer.sent..];
     const sent = linux.sendto(peer.fd, remaining.ptr, remaining.len, linux.MSG.NOSIGNAL, null, 0);
     switch (linux.errno(sent)) {
         .SUCCESS => if (sent != 0) {
@@ -149,13 +193,8 @@ fn servicePeer(self: *Server, ready: i16) void {
 }
 
 fn detach(self: *Server) void {
-    if (self.peer) |peer| close(peer.fd);
+    if (self.peer) |peer| Tcp.close(peer.fd);
     self.peer = null;
-}
-
-fn close(fd: linux.fd_t) void {
-    const result = linux.close(fd);
-    std.debug.assert(linux.errno(result) == .SUCCESS);
 }
 
 test "loopback reconnect observes the same child after canonical progress while detached" {
@@ -177,7 +216,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         .environment = .empty,
         .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
         .rows = 3,
-        .cols = row_bytes,
+        .cols = Wire.row_bytes,
     });
     defer terminal.deinit();
 
@@ -187,13 +226,26 @@ test "loopback reconnect observes the same child after canonical progress while 
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&loop.address.addr));
 
     try waitForRow(&loop, "before:");
+    {
+        const invalid = try Tcp.connect(loop.endpoint());
+        defer Tcp.close(invalid);
+        try stepTest(&loop);
+        try sendTest(invalid, &.{ 'H', 'S', 2, 1 });
+        try stepTest(&loop);
+        try std.testing.expect(loop.peer == null);
+    }
     const before = blk: {
-        const first = try connect(&loop.address);
-        defer close(first);
-        break :blk try receiveFrame(&loop, first);
+        const first = try Tcp.connect(loop.endpoint());
+        defer Tcp.close(first);
+        try stepTest(&loop);
+        try sendTest(first, Wire.attach[0..2]);
+        try stepTest(&loop);
+        try std.testing.expect(loop.peer.?.frame == null);
+        try sendTest(first, Wire.attach[2..]);
+        break :blk try receiveSnapshot(&loop, first);
     };
-    try std.testing.expect(std.mem.startsWith(u8, before[8..], "before:"));
-    const pid = try parsePid(before[15..]);
+    try std.testing.expect(std.mem.startsWith(u8, &before.row, "before:"));
+    const pid = try parsePid(before.row[7..]);
 
     for (0..120) |_| {
         if (loop.peer == null) break;
@@ -209,12 +261,15 @@ test "loopback reconnect observes the same child after canonical progress while 
     try std.testing.expect(loop.peer == null);
     try std.testing.expect(terminal.child_exit == null);
 
-    const second = try connect(&loop.address);
-    defer close(second);
-    const after = try receiveFrame(&loop, second);
-    try std.testing.expect(std.mem.startsWith(u8, after[8..], "after:"));
-    try std.testing.expectEqual(pid, try parsePid(after[14..]));
-    try std.testing.expect(std.mem.readInt(u64, after[0..8], .big) > std.mem.readInt(u64, before[0..8], .big));
+    const second = try Tcp.connect(loop.endpoint());
+    defer Tcp.close(second);
+    try stepTest(&loop);
+    try sendTest(second, &Wire.attach);
+    const after = try receiveSnapshot(&loop, second);
+    try std.testing.expect(std.mem.startsWith(u8, &after.row, "after:"));
+    try std.testing.expectEqual(pid, try parsePid(after.row[6..]));
+    try std.testing.expect(after.revision > before.revision);
+    try std.testing.expect(after.attachment > before.attachment);
     try terminal.queueInput("finish\n");
     for (0..120) |_| {
         if (terminal.output_closed and terminal.child_exit != null) break;
@@ -224,20 +279,12 @@ test "loopback reconnect observes the same child after canonical progress while 
     try std.testing.expectEqual(@as(?Terminal.ChildExit, .{ .code = 7 }), terminal.child_exit);
 }
 
-fn connect(address: *const linux.sockaddr.in) !linux.fd_t {
-    const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
-    const fd: linux.fd_t = @intCast(opened);
-    errdefer close(fd);
-    switch (linux.errno(linux.connect(fd, address, @sizeOf(linux.sockaddr.in)))) {
-        .SUCCESS, .INPROGRESS => {},
-        else => return error.ConnectFailed,
-    }
-    return fd;
+fn sendTest(fd: linux.fd_t, request: []const u8) !void {
+    try std.testing.expectEqual(request.len, linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0));
 }
 
-fn receiveFrame(loop: *Server, fd: linux.fd_t) !Frame {
-    var frame: Frame = undefined;
+fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !Wire.Snapshot {
+    var frame: Wire.Frame = undefined;
     var received: usize = 0;
     for (0..120) |_| {
         // A receiver must not depend on the sender's write boundaries.
@@ -248,7 +295,7 @@ fn receiveFrame(loop: *Server, fd: linux.fd_t) !Frame {
             .SUCCESS => {
                 if (n == 0) return error.UnexpectedPeerEof;
                 received += n;
-                if (received == frame.len) return frame;
+                if (received == frame.len) return Wire.Snapshot.decode(&frame);
             },
             else => return error.ReceiveFailed,
         }
@@ -266,7 +313,7 @@ fn waitForRow(loop: *Server, prefix: []const u8) !void {
                 break;
             }
         }
-        if (match) for (prefix.len..row_bytes) |index| {
+        if (match) for (prefix.len..Wire.row_bytes) |index| {
             if (view.cellAt(0, @intCast(index)) == ';') return;
         };
         try stepTest(loop);
