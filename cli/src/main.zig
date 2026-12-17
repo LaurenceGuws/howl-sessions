@@ -144,32 +144,11 @@ pub fn main(init: std.process.Init) !u8 {
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
                 .attach, .attach_route, .attach_socket, .attach_session => {
-                    const address: Attach.Address = switch (call.action) {
-                        .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },
-                        .attach_route => .{ .route = .{
-                            .name = call.argument(0).?.text,
-                            .config = if (call.option("config")) |value| value.text else {
-                                try reportError(init, "attach", "attach route requires --config");
-                                return 2;
-                            },
-                            .ssh_config = if (call.option("ssh-config")) |value| value.text else null,
-                        } },
-                        .attach_socket => .{ .unix = call.argument(0).?.text },
-                        .attach_session => .{ .local = call.argument(0).?.text },
-                        else => return 2,
-                    };
-                    Attach.attach(
-                        init,
-                        address,
-                        if (call.option("input")) |value| value.text else null,
-                        if (call.option("resize")) |value| value.text else null,
-                        call.option("watch") != null,
-                        call.option("drive") != null,
-                        writer,
-                    ) catch |err| {
+                    attachFromCli(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.InvalidSessionName => "invalid local session name",
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
+                            error.RouteConfigRequired => "attach route requires --config",
                             error.RouteUnknown => "Hopward does not know that route",
                             error.InvalidRouteConfig => "invalid or unsupported Lua route configuration",
                             error.InvalidPort => "port must be 1 through 65535",
@@ -189,7 +168,7 @@ pub fn main(init: std.process.Init) !u8 {
                         };
                         try reportError(init, "attach", message);
                         return switch (err) {
-                            error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath => 2,
+                            error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.RouteConfigRequired => 2,
                             else => 1,
                         };
                     };
@@ -232,6 +211,42 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// Lists bounded socket candidates in name order, probing without attaching.
+fn attachFromCli(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
+    const mode: Attach.Mode = if (call.option("resize")) |value| blk: {
+        const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
+        const rows = std.fmt.parseUnsigned(u16, value.text[0..x], 10) catch return error.InvalidTerminalSize;
+        const cols = std.fmt.parseUnsigned(u16, value.text[x + 1 ..], 10) catch return error.InvalidTerminalSize;
+        if (rows == 0 or cols == 0) return error.InvalidTerminalSize;
+        break :blk .{ .once = .{ .resize = .{ .rows = rows, .cols = cols } } };
+    } else if (call.option("input")) |value|
+        .{ .once = .{ .input = value.text } }
+    else if (call.option("watch") != null)
+        .watch
+    else if (call.option("drive") != null)
+        .drive
+    else
+        .{ .once = .observe };
+
+    const value = call.argument(0).?.text;
+    const address: Attach.Address = switch (call.action) {
+        .attach => direct: {
+            const port = call.argument(1).?.unsigned;
+            if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
+            const ip = std.Io.net.Ip4Address.parse(value, @intCast(port)) catch return error.InvalidAddress;
+            break :direct .{ .direct = .{ .tcp = ip } };
+        },
+        .attach_socket => .{ .direct = .{ .unix = try Socket.Path.parse(value) } },
+        .attach_session => .{ .direct = .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value) } },
+        .attach_route => .{ .route = .{
+            .name = value,
+            .config = (call.option("config") orelse return error.RouteConfigRequired).text,
+            .ssh_config = if (call.option("ssh-config")) |option| option.text else null,
+        } },
+        .list, .stop, .completion => return error.InvalidAttachAction,
+    };
+    return Attach.attach(init, address, mode, out);
+}
+
 fn listSessions(init: std.process.Init, out: *std.Io.Writer) !void {
     const directory = Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), false) catch |err| switch (err) {
         error.FileNotFound => return,
