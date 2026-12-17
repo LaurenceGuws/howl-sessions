@@ -8,10 +8,28 @@ route. iOS is deferred because the operator currently cannot sideload freely.
 
 ## Current checkpoint
 
-December 14, 2026: clean foundation reset. No implementation, build, release,
-listener, client or deployment is claimed. Historical source remains in Git;
-November's unpublished terminal experiment has a verified recovery record
-outside the checkout. See decisionlog.md for previous decisions and limits.
+December 17, 2026: the local Linux headless proof composes released Howl PTY
+`0.1.7-dev.1` and Howl VT `0.1.12-dev.1` with immutable Zig package hashes.
+From this checkout, on Zig 0.17.0:
+
+```sh
+zig build check test
+```
+
+`src/Terminal.zig` owns the child PTY and canonical VT together. It completes
+only when both the child has exited and the PTY output is drained. The master
+is watched for readable output even when a reply is waiting for write capacity.
+When the write side closes, count replies still in VT and keep draining output.
+SIGCHLD wakes the loop,
+but the PTY remains the sole child authority. A timeout does not destroy the
+terminal: the caller can resume service or release it explicitly.
+
+The native tests at the bottom of `src/Terminal.zig` run synthetic children to
+check clientless replies, ordered replies under pressure, final output after
+hangup, both orders of exit and EOF, timeout and failed launch cleanup. The runner
+is single-threaded. No resident, listener, client, release or deployment is
+claimed. Historical source remains in Git; November's unpublished experiment
+has a separate verified recovery record. See decisionlog.md for prior decisions.
 
 Howl's local application is independent. Howl Sessions does not own VT parsing,
 fonts, rendering, a local desktop or process primitives. It owns when terminals

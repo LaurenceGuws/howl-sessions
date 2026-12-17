@@ -1,0 +1,22 @@
+.{
+    .name = .howl_sessions,
+    .version = "0.0.0",
+    .fingerprint = 0x4f29d39baa9847e5,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .howl_pty = .{
+            .url = "https://github.com/LaurenceGuws/howl/releases/download/howl-pty-v0.1.7-dev.1/howl-pty-0.1.7-dev.tar.gz",
+            .hash = "howl_pty-0.1.7-dev-FlzocEC5AQCaehKmzILSF7N7nNfM5l_sbaYa5w3Rs9lo",
+        },
+        .howl_vt = .{
+            .url = "https://github.com/LaurenceGuws/howl/releases/download/howl-vt-v0.1.12-dev.1/howl-vt-0.1.12-dev.tar.gz",
+            .hash = "howl_vt-0.1.12-dev-DNIreSzlSwDzvtXqprmRFzfTdX7FDA8wHk3N0WSTviBH",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zig-audit.json",
+        "src",
+    },
+}
