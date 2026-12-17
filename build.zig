@@ -23,12 +23,11 @@ pub fn build(b: *std.Build) void {
     audit.setCwd(b.path("."));
     check.dependOn(&audit.step);
 
-    const config = b.addWriteFiles().add("smoke.lua", "return {listen={host='127.0.0.1',port=0}}");
     const smoke = b.addSystemCommand(&.{"/usr/bin/bash"});
     smoke.addFileArg(b.path("smoke.sh"));
     smoke.addArtifactArg(server_bin);
     smoke.addArtifactArg(cli_bin);
-    smoke.addFileArg(config);
+    smoke.setCwd(b.path("."));
     smoke.expectExitCode(0);
     tests.dependOn(&smoke.step);
     b.default_step = check;

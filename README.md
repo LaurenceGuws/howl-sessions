@@ -145,7 +145,7 @@ are created, attached, detached, serviced, recovered and destroyed.
   and its attach-only **howl-session** CLI. The host does not compile or link
   the server, PTY, VT or Lua, or resolve the server-only packages.
 - The top-level build stages both owner artifacts and runs their checks,
-  repository audit, and a real host-to-server attach smoke.
+  repository audit, and a real local attach over a private Unix socket.
 
 Run **zig build check test** at the checkout root or either build root.\nThe CLI build reads the server-owned client source from the same checkout. Run
 **zig build install** at the top level to stage both executables in
