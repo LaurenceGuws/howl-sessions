@@ -17,6 +17,15 @@ pub const StartOptions = struct {
     history_rows: u16 = 0,
 };
 
+/// Maximum raw input admitted in one local service slot.
+pub const max_input_bytes = 4096;
+
+/// Errors from admitting a whole input slice (no partial admission).
+pub const InputError = error{ InputTooLarge, InputPending, ChildClosed };
+
+/// A failed PTY resize must not change canonical geometry.
+pub const ResizeError = vt.Terminal.ResizeError || pty.ResizeError;
+
 /// Exit status as reported by the PTY's child owner.
 pub const ChildExit = pty.ChildExit;
 
@@ -27,6 +36,12 @@ output_closed: bool,
 write_closed: bool,
 // Counts bytes still in VT when the master can no longer accept replies.
 undelivered_reply_bytes: usize,
+input: [max_input_bytes]u8,
+input_start: usize,
+input_end: usize,
+// The reply prefix that was already queued when input was admitted.
+replies_before_input: usize,
+undelivered_input_bytes: usize,
 
 /// Initializes this terminal in place and launches its child.
 /// Keep it at this address until deinit; observation borrows its storage.
@@ -47,6 +62,10 @@ pub fn start(self: *Terminal, allocator: std.mem.Allocator, options: StartOption
     self.output_closed = false;
     self.write_closed = false;
     self.undelivered_reply_bytes = 0;
+    self.input_start = 0;
+    self.input_end = 0;
+    self.replies_before_input = 0;
+    self.undelivered_input_bytes = 0;
 }
 
 /// Tears down the child and releases the terminal. Does not leave a live PTY.
@@ -59,6 +78,26 @@ pub fn deinit(self: *Terminal) void {
 /// Borrows the canonical terminal state until its next mutation.
 pub fn observation(self: *const Terminal) *const vt.Terminal.Observation {
     return self.emulator.observation();
+}
+
+/// Copies literal PTY input for the next writable turn. Older VT replies
+/// stay ahead of it; replies generated after admission stay behind it.
+pub fn queueInput(self: *Terminal, bytes: []const u8) InputError!void {
+    if (bytes.len == 0) return;
+    if (self.write_closed or self.child_exit != null) return error.ChildClosed;
+    if (bytes.len > self.input.len) return error.InputTooLarge;
+    if (self.input_end != 0) return error.InputPending;
+    @memcpy(self.input[0..bytes.len], bytes);
+    self.input_end = bytes.len;
+    self.replies_before_input = self.emulator.replyBytes().len;
+}
+
+/// Prepares canonical rows and columns, updates the PTY, then commits the VT.
+pub fn resize(self: *Terminal, rows: u16, cols: u16) ResizeError!void {
+    var prepared = try self.emulator.prepareResize(rows, cols);
+    defer prepared.deinit();
+    try self.process.resize(cols, rows);
+    prepared.commit();
 }
 
 /// Services the terminal on the process's sole Linux thread until both child
@@ -92,7 +131,7 @@ pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
         if (self.output_closed) if (self.child_exit) |status| return status;
         const now = try monotonicTime();
         if (now >= deadline) return error.TimedOut;
-        const can_write = !self.write_closed and self.emulator.replyBytes().len != 0;
+        const can_write = !self.write_closed and (self.input_end != 0 or self.emulator.replyBytes().len != 0);
         var fds = [_]linux.pollfd{
             .{ .fd = if (self.output_closed) -1 else master, .events = linux.POLL.IN | (if (can_write) @as(i16, linux.POLL.OUT) else 0) },
             .{ .fd = child_signal, .events = linux.POLL.IN },
@@ -126,7 +165,7 @@ pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
         // HUP while the final bytes remain readable on the master.
         if (hangup) try self.closeWrite();
         if (can_write and !self.write_closed and ready & linux.POLL.OUT != 0)
-            try self.writeReply();
+            try self.writePending();
         if (ready & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
             try self.readOutput(ready & (linux.POLL.HUP | linux.POLL.ERR) != 0);
     }
@@ -140,18 +179,39 @@ fn observeChildExit(self: *Terminal) !void {
     }
 }
 
-fn writeReply(self: *Terminal) !void {
-    const count = self.process.write(self.emulator.replyBytes()) catch |err| switch (err) {
+fn writePending(self: *Terminal) !void {
+    const replies = self.emulator.replyBytes();
+    const writing_input = self.input_end != 0 and self.replies_before_input == 0;
+    const bytes = if (writing_input)
+        self.input[self.input_start..self.input_end]
+    else if (self.input_end != 0)
+        replies[0..self.replies_before_input]
+    else
+        replies;
+    const count = self.process.write(bytes[0..@min(bytes.len, max_input_bytes)]) catch |err| switch (err) {
         error.WouldBlock, error.Interrupted => return,
         error.ChildClosed => return self.closeWrite(),
         else => return err,
     };
-    if (count == 0) return error.ReplyWriteStalled;
-    try self.emulator.consumeReplyBytes(count);
+    if (count == 0) return error.PtyWriteStalled;
+    if (writing_input) {
+        self.input_start += count;
+        if (self.input_start == self.input_end) {
+            self.input_start = 0;
+            self.input_end = 0;
+        }
+    } else {
+        try self.emulator.consumeReplyBytes(count);
+        if (self.input_end != 0) self.replies_before_input -= count;
+    }
 }
 
 fn closeWrite(self: *Terminal) !void {
     self.write_closed = true;
+    self.undelivered_input_bytes +|= self.input_end - self.input_start;
+    self.input_start = 0;
+    self.input_end = 0;
+    self.replies_before_input = 0;
     try self.retireUndeliverableReplies();
 }
 
@@ -212,6 +272,81 @@ test "a child gets its cursor reply without an attached client" {
     try std.testing.expectEqual(@as(usize, 0), terminal.emulator.replyBytes().len);
     try expectRow(&terminal, 0, "reply-ok");
     try expectRow(&terminal, 1, "late-tail");
+}
+
+test "a real child receives older reply, local input and newer reply in order at its new size" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal,
+        \\set -eu
+        \\/usr/bin/stty raw -echo
+        \\printf '\033[6n'
+        \\actual=$(/usr/bin/dd bs=1 count=16 status=none)
+        \\[[ $actual == $'\033[1;1Rsample\033[0n' ]] || exit 91
+        \\printf '%s\r\n' "$(/usr/bin/stty size)"
+        \\printf '%s' "sample"
+    );
+    defer terminal.deinit();
+
+    // Read the child's query without servicing writes, so the older reply
+    // really is pending at the point of admission.
+    var fds = [_]linux.pollfd{.{ .fd = try terminal.process.masterFd(), .events = linux.POLL.IN }};
+    for (0..6) |_| {
+        const ready = linux.poll(&fds, fds.len, test_timeout_ms);
+        try std.testing.expectEqual(@as(usize, 1), ready);
+        try std.testing.expect(fds[0].revents & linux.POLL.IN != 0);
+        try terminal.readOutput(false);
+        if (terminal.emulator.replyBytes().len != 0) break;
+    }
+    try std.testing.expectEqualStrings("\x1b[1;1R", terminal.emulator.replyBytes());
+    try terminal.resize(5, 40);
+    const view = terminal.observation().semanticView(0);
+    try std.testing.expectEqual(@as(u16, 5), view.rows);
+    try std.testing.expectEqual(@as(u16, 40), view.cols);
+    const oversized: [max_input_bytes + 1]u8 = @splat(0);
+    try std.testing.expectError(error.InputTooLarge, terminal.queueInput(&oversized));
+    var input = "sample".*;
+    try terminal.queueInput(&input);
+    @memset(&input, '!');
+    try std.testing.expectError(error.InputPending, terminal.queueInput("unaccepted"));
+    // Stage a newer VT query before servicing writes to prove the boundary.
+    const query = "\x1b[5n";
+    const progress = try terminal.emulator.feedAtServiceBoundary(query, try monotonicTime());
+    try std.testing.expectEqual(query.len, progress.consumed);
+    try std.testing.expectEqualStrings("\x1b[1;1R\x1b[0n", terminal.emulator.replyBytes());
+
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(usize, 0), terminal.undelivered_input_bytes);
+    try expectRow(&terminal, 0, "5 40");
+    try expectRow(&terminal, 1, "sample");
+}
+
+test "hangup accounts for accepted input that never reached the PTY" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal, "exit 0");
+    defer terminal.deinit();
+    try terminal.queueInput("unsent");
+    // Witness HUP before running service so the pending write cannot win
+    // a race with the test child closing its slave.
+    var fds = [_]linux.pollfd{.{ .fd = try terminal.process.masterFd(), .events = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&fds, fds.len, test_timeout_ms));
+    try std.testing.expect(fds[0].revents & linux.POLL.HUP != 0);
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(usize, "unsent".len), terminal.undelivered_input_bytes);
+    try std.testing.expectError(error.ChildClosed, terminal.queueInput("not accepted"));
+}
+
+test "failed PTY resize preserves canonical size and revision" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal, "exec /usr/bin/sleep 30");
+    defer terminal.deinit();
+    const revision = terminal.observation().semanticSequence();
+    terminal.process.stop();
+    try std.testing.expectError(error.NotStarted, terminal.resize(5, 40));
+    const snapshot = terminal.observation();
+    try std.testing.expectEqual(revision, snapshot.semanticSequence());
+    const view = snapshot.semanticView(0);
+    try std.testing.expectEqual(@as(u16, 3), view.rows);
+    try std.testing.expectEqual(@as(u16, 32), view.cols);
 }
 
 test "output advances while replies are backpressured and every reply arrives in order" {
