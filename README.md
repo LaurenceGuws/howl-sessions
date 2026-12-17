@@ -106,8 +106,12 @@ not the child. Disconnect never replays input. A foreground drive sends its
 initial size and the latest `SIGWINCH` size through the same acknowledged
 control lane. A larger TTY keeps as many columns and then as many rows as
 fit within the 512-per-axis and 4,096-cell bounds; zero-size observations
-send nothing. Redirected stdin does not resize. Terminal-style rendering
-is not part of this cut. The Linux PTY smoke uses Python 3.
+send nothing. Redirected stdin does not resize. With stdin and stdout on
+the same foreground ANSI terminal, drive draws the grid and cursor in the
+local alternate screen, leaving your original scrollback alone. The original
+screen returns on detach, disconnect or handled termination. Redirected
+output remains a plain snapshot stream. This view is text-only: styling and
+scrollback are not carried over the wire. The Linux PTY smoke uses Python 3.
 
 ## Select a server
 

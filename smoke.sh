@@ -452,6 +452,7 @@ def exercise(action, extra=(), expected=0):
         os.close(write_gate)
         os.read(read_gate, 1)
         os.close(read_gate)
+        os.environ["TERM"] = "xterm-256color"
         os.execv(sys.argv[1], [sys.argv[1], "attach", "--drive", *extra])
     os.close(read_gate)
     waited = False
@@ -461,29 +462,33 @@ def exercise(action, extra=(), expected=0):
         os.write(write_gate, b"x")
         deadline = time.monotonic() + 5
         output = bytearray()
+        trace = bytearray()
 
         def expect(needle):
             nonlocal output
             while needle not in output:
                 ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
                 assert ready, (needle, bytes(output))
-                output.extend(os.read(fd, 65536))
+                data = os.read(fd, 65536)
+                trace.extend(data)
+                output.extend(data)
             del output[:output.index(needle) + len(needle)]
 
         if action != "reject":
+            expect(b"\x1b[?1049h")
             expect(b"tty-ready")
             assert not termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)
             if action == "detach":
-                expect(b"size 27x90")
+                expect(b"\x1b[27;1H")
                 os.write(fd, b"S")
                 expect(b"kernel:27 90")
                 for cols in range(91, 105):
                     termios.tcsetwinsize(fd, (28, cols))
-                expect(b"size 28x104")
+                expect(b"\x1b[28;1H")
                 os.write(fd, b"S")
                 expect(b"kernel:28 104")
                 termios.tcsetwinsize(fd, (70, 160))
-                expect(b"size 25x160")
+                expect(b"\x1b[25;1H")
                 os.write(fd, b"S")
                 expect(b"kernel:25 160")
                 os.write(fd, b"A")
@@ -503,6 +508,22 @@ def exercise(action, extra=(), expected=0):
             time.sleep(0.01)
         assert waited, action
         assert termios.tcgetattr(fd) == original, action
+        while select.select([fd], [], [], 0)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError as error:
+                if error.errno != 5:  # Linux EIO once the slave closes.
+                    raise
+                break
+            if not data:
+                break
+            trace.extend(data)
+        expected_screens = int(action != "reject")
+        assert trace.count(b"\x1b[?1049h") == expected_screens, action
+        assert trace.count(b"\x1b[?1049l") == expected_screens, action
+        if expected_screens:
+            assert b"\x1b[?1049l\x1b[?25h" in trace, action
+            assert b"attachment " not in trace, action
     finally:
         if not waited:
             os.kill(pid, signal.SIGTERM)
@@ -519,4 +540,4 @@ status=0
 wait "$alpha" || status=$?
 alpha=
 [[ $status == 23 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
-echo 'controlling PTY: immediate input, resize grid and child size agree, safe detach and restoration'
+echo 'controlling PTY: alternate screen enters once, redraw and resize, leaves on detach/signal/exit'

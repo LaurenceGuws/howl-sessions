@@ -159,6 +159,7 @@ pub fn main(init: std.process.Init) !u8 {
                             error.TtySizeReadFailed => "could not read the local terminal size",
                             error.TtyModeFailed => "could not set or restore local terminal mode",
                             error.DriveInterrupted => "drive interrupted; the remote terminal stays open",
+                            error.ScreenRestoreFailed => "could not restore the local display",
                             error.DisplayStalled => "display stopped draining the final view",
                             else => @errorName(err),
                         };

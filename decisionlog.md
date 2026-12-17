@@ -317,3 +317,11 @@ latest valid size while a control receipt is pending. Use the existing grid
 budget and send no geometry for pipes or zero-size observations. One-shot
 resize and duplex resize share the same PTY/VT transaction. No change to
 the snapshot format or the display implementation.
+
+## Paint interactive drive in the local alternate screen
+
+Keep the plain snapshot stream for redirected output. On an ANSI controlling
+terminal, enter the alternate screen only after receiving a valid grid.
+Repaint in place and place the local cursor from the snapshot. Leave the
+alternate screen on normal and handled error paths without changing the
+remote alternate buffer or shell scrollback. The view remains text-only.
