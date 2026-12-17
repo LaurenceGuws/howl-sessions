@@ -187,13 +187,20 @@ pub fn writeScrollback(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: S
 
 /// Reads one server inventory without creating a terminal attachment.
 pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, view: Protocol.Inventory.View, out: *std.Io.Writer) !void {
+    const body = try readInventory(allocator, fd, deadline);
+    defer allocator.free(body);
+    try Protocol.Inventory.write(body, view, out);
+}
+
+/// Reads a bounded inventory body; decode its typed rows before display.
+pub fn readInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline) ![]u8 {
     try writeAll(fd, deadline, &Protocol.Inventory.request);
     var header: Protocol.Inventory.ReplyHeader = undefined;
     try readAll(fd, deadline, &header);
     const body = try allocator.alloc(u8, try Protocol.Inventory.decodeLength(&header));
-    defer allocator.free(body);
+    errdefer allocator.free(body);
     try readAll(fd, deadline, body);
-    try Protocol.Inventory.write(body, view, out);
+    return body;
 }
 
 fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Protocol.HeaderBytes) !Snapshot {

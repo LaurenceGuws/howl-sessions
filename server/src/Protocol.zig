@@ -743,10 +743,81 @@ pub const Inventory = struct {
     /// Selects an overview, names, or the terminal rows in one named session.
     pub const View = union(enum) { all, sessions, terminals: []const u8 };
 
+    /// A terminal's stable ID and borrowed display caption.
+    pub const Item = struct { id: u64, caption: []const u8 };
+    /// A named session with terminal rows in server order.
+    pub const Session = struct {
+        name: []const u8,
+        items: [max_terminals]Item = undefined,
+        count: u8,
+
+        /// Borrows only the initialized prefix.
+        pub fn terminals(self: *const Session) []const Item {
+            return self.items[0..self.count];
+        }
+    };
+    /// A validated inventory whose text borrows its original wire bytes.
+    pub const Catalog = struct {
+        items: [max_sessions]Session = undefined,
+        count: u8,
+
+        /// Borrows only the initialized prefix.
+        pub fn sessions(self: *const Catalog) []const Session {
+            return self.items[0..self.count];
+        }
+    };
+
+    /// Decodes one entire frame before any consumer can display it.
+    pub fn decode(bytes: []const u8) !Catalog {
+        var remaining = bytes;
+        const count = (try take(&remaining, 1))[0];
+        if (count > max_sessions) return error.InvalidInventory;
+        var result: Catalog = .{ .count = count };
+        for (0..count) |index| {
+            const name_len = (try take(&remaining, 1))[0];
+            if (name_len == 0 or name_len > max_name) return error.InvalidInventory;
+            const name = try take(&remaining, name_len);
+            for (name) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidInventory;
+            }
+            for (result.items[0..index]) |prior| {
+                if (std.mem.eql(u8, prior.name, name)) return error.InvalidInventory;
+            }
+            const terminal_count = (try take(&remaining, 1))[0];
+            if (terminal_count > max_terminals) return error.InvalidInventory;
+            const session = &result.items[index];
+            session.* = .{ .name = name, .count = terminal_count };
+            for (0..terminal_count) |item_index| {
+                const id = std.mem.readInt(u64, (try take(&remaining, 8))[0..8], .big);
+                if (id == 0) return error.InvalidInventory;
+                for (session.items[0..item_index]) |prior| if (prior.id == id) return error.InvalidInventory;
+                const caption_len = (try take(&remaining, 1))[0];
+                const caption = try take(&remaining, caption_len);
+                if (!validCaption(caption)) return error.InvalidInventory;
+                session.items[item_index] = .{ .id = id, .caption = caption };
+            }
+        }
+        if (remaining.len != 0) return error.InvalidInventory;
+        return result;
+    }
+
     /// Validates the entire payload before making any of it visible.
     pub fn write(body: []const u8, view: View, out: *std.Io.Writer) !void {
-        try walk(body, view, null);
-        try walk(body, view, out);
+        const catalog = try decode(body);
+        var found = view != .terminals;
+        for (catalog.sessions()) |*session| {
+            if (view != .terminals) try out.print("{s}\n", .{session.name});
+            const selected = view == .all or (view == .terminals and std.mem.eql(u8, view.terminals, session.name));
+            if (!selected) continue;
+            found = true;
+            for (session.terminals(), 1..) |item, index| {
+                if (item.caption.len == 0)
+                    try out.print("  {d}  term{d}\n", .{ item.id, index })
+                else
+                    try out.print("  {d}  {d} · {s}\n", .{ item.id, index, item.caption });
+            }
+        }
+        if (!found) return error.SessionMissing;
     }
 
     fn take(body: *[]const u8, count: usize) ![]const u8 {
@@ -754,54 +825,6 @@ pub const Inventory = struct {
         const bytes = body.*[0..count];
         body.* = body.*[count..];
         return bytes;
-    }
-
-    fn walk(bytes: []const u8, view: View, out: ?*std.Io.Writer) !void {
-        var remaining = bytes;
-        var found = view != .terminals;
-        const count = (try take(&remaining, 1))[0];
-        if (count > max_sessions) return error.InvalidInventory;
-        var ids: [max_terminals]u64 = undefined;
-        var names: [max_sessions][]const u8 = undefined;
-        for (0..count) |session_index| {
-            const name_len = (try take(&remaining, 1))[0];
-            if (name_len == 0 or name_len > max_name) return error.InvalidInventory;
-            const name = try take(&remaining, name_len);
-            for (name) |byte| {
-                if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidInventory;
-            }
-            if (out == null) {
-                for (names[0..session_index]) |prior| {
-                    if (std.mem.eql(u8, prior, name)) return error.InvalidInventory;
-                }
-                names[session_index] = name;
-            }
-            const terminals = (try take(&remaining, 1))[0];
-            if (terminals > max_terminals) return error.InvalidInventory;
-            const selected = view == .all or (view == .terminals and std.mem.eql(u8, view.terminals, name));
-            found = found or selected;
-            if (out != null and view != .terminals) try out.?.print("{s}\n", .{name});
-            for (0..terminals) |index| {
-                const id = std.mem.readInt(u64, (try take(&remaining, 8))[0..8], .big);
-                if (id == 0) return error.InvalidInventory;
-                if (out == null) {
-                    if (std.mem.indexOfScalar(u64, ids[0..index], id) != null) return error.InvalidInventory;
-                    ids[index] = id;
-                }
-                const caption_len = (try take(&remaining, 1))[0];
-                const caption = try take(&remaining, caption_len);
-                if (!validCaption(caption)) return error.InvalidInventory;
-                if (out != null and selected) {
-                    const writer = out.?;
-                    if (caption.len == 0)
-                        try writer.print("  {d}  term{d}\n", .{ id, index + 1 })
-                    else
-                        try writer.print("  {d}  {d} · {s}\n", .{ id, index + 1, caption });
-                }
-            }
-        }
-        if (remaining.len != 0) return error.InvalidInventory;
-        if (!found) return error.SessionMissing;
     }
 };
 
