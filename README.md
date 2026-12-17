@@ -53,7 +53,7 @@ foreground. It exits with the child's status after draining output.
 SIGINT/SIGTERM close the listener and release the child. A separate command
 can read one development snapshot from the printed endpoint:
 
-    zig-out/bin/howl-session attach 127.0.0.1 4712
+    zig-out/bin/howl-session attach 127.0.0.1 --port 4712
 
 The versioned handshake must finish before any snapshot is sent. Version 6
 returns a new attachment ID, the terminal revision, geometry, cursor and the
@@ -66,7 +66,7 @@ The server holds one owned frame with a send deadline. Styling and line
 presentation are not encoded yet. Plain attach is read-only. Use an optional
 literal input chunk to queue one request on the same attachment:
 
-    howl-session attach 127.0.0.1 4712 --input "$input_bytes"
+    howl-session attach 127.0.0.1 --port 4712 --input "$input_bytes"
 
 No newline is added. The request is limited to 4 KiB and must arrive in full
 before any bytes are queued. A receipt means accepted by the terminal queue,
@@ -74,13 +74,13 @@ not executed by the child. No automatic replay occurs after disconnect.
 The snapshot is captured before the input; a fresh attach reads the newer
 view. Resize is a separate one-shot action and conflicts with input:
 
-    howl-session attach 127.0.0.1 4712 --resize 30x100
+    howl-session attach 127.0.0.1 --port 4712 --resize 30x100
 
 The server bounds the new geometry before mutation, prepares the VT, updates
 the PTY, then commits the VT. An accepted receipt means both now agree. A plain
 attach never resizes the child. For continuous read-only views use:
 
-    howl-session attach 127.0.0.1 4712 --watch
+    howl-session attach 127.0.0.1 --port 4712 --watch
 
 The watch blocks when the VT is unchanged. It acknowledges a frame only after
 printing it, and the server sends only the latest changed view once that
@@ -89,7 +89,7 @@ acknowledgment expires. A final changed view is drained on child exit.
 Watch itself cannot submit input or resize. To drive one child interactively
 over the same connection, use:
 
-    howl-session attach 127.0.0.1 4712 --drive
+    howl-session attach 127.0.0.1 --port 4712 --drive
 
 Drive forwards standard input and prints live snapshots. Input receipts and
 display credits are separate, so input can keep moving while the display is
@@ -101,7 +101,7 @@ are not part of this cut.
 To attach through a named route, give the CLI its own bounded, startup-only
 Lua catalog:
 
-    howl-session attach route lab/session --config routes.lua --drive
+    howl-session attach lab/session --remote --config routes.lua --drive
 
     return {
       transports = { lab = { kind = "direct" } },
@@ -131,10 +131,10 @@ by the account, preferably under its OS-managed runtime directory:
 
 Start with that Lua config, then attach with:
 
-    howl-session attach socket /run/user/1000/howl-private/session.sock --drive
+    howl-session attach /run/user/1000/howl-private/session.sock --socket --drive
 
 This Unix path also works with an operator-provisioned private OpenSSH
-StreamLocal forward and remains separate from attach route. Its same-account
+StreamLocal forward and remains separate from attach --remote. Its same-account
 checks and the server listener admission policy are unchanged.
 
 This mode opens no TCP listener. The server creates a mode-0600 socket, checks
@@ -164,7 +164,7 @@ you already use):
 From another shell:
 
     howl-session list
-    howl-session attach session work --drive
+    howl-session attach work --drive
     howl-session stop work
 
 Each name owns a Unix socket under the account's private

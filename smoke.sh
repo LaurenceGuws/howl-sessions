@@ -39,7 +39,7 @@ pid=$fixture_PID
 read -r -t 5 listening endpoint <&"${fixture[0]}"
 [[ $listening == listening && $endpoint == "unix:$socket" && -S $socket ]]
 [[ $(stat -c '%a:%u' "$socket") == "600:$UID" ]]
-output=$(timeout 5 "$cli" attach socket "$socket" --input $'done\n')
+output=$(timeout 5 "$cli" attach "$socket" --socket --input $'done\n')
 [[ $output == *"input queued"* ]]
 status=0
 wait "$pid" || status=$?
@@ -67,10 +67,13 @@ exec {dev_fd}>&-
 
 printf 'return { transports={loop={kind="direct"}}, routes={["lab/session"]={transport="loop",destination_host="127.0.0.1",destination_port=%s}} }\n' "$port" > "$fixture_dir/routes.lua"
 
+output=$(timeout 5 "$cli" attach 127.0.0.1 --port "$port")
+[[ $output == attachment* ]]
+
 status=0
-output=$(timeout 5 "$cli" attach route lab/unknown --config "$fixture_dir/routes.lua" 2>&1) || status=$?
+output=$(timeout 5 "$cli" attach lab/unknown --remote --config "$fixture_dir/routes.lua" 2>&1) || status=$?
 [[ $status == 1 && $output == *"Hopward does not know that route"* ]]
-output=$(timeout 5 "$cli" attach route lab/session --config "$fixture_dir/routes.lua" --input $'routed\n')
+output=$(timeout 5 "$cli" attach lab/session --remote --config "$fixture_dir/routes.lua" --input $'routed\n')
 [[ $output == *"input queued"* ]]
 status=0
 wait "$pid" || status=$?
@@ -111,7 +114,7 @@ output=$("$server" --name ../escape -- /path/that/must/not/start 2>&1) || status
 
 mkfifo -- "$fixture_dir/input"
 exec {drive_input}<>"$fixture_dir/input"
-"$cli" attach session alpha --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach alpha --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ ready'
 alpha_identity=$(grep -Eo 'alpha pid=[0-9]+' "$fixture_dir/drive.log" | head -1)
@@ -124,10 +127,10 @@ status=0
 wait "$driver" || status=$?
 driver=
 [[ $status == 143 ]]
-output=$(timeout 5 "$cli" attach session alpha)
+output=$(timeout 5 "$cli" attach alpha)
 [[ $output == *"$alpha_identity value=first"* && $output != *"beta pid="* ]]
 
-"$cli" attach session alpha --watch >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach alpha --watch >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
 [[ $("$cli" stop alpha) == 'alpha: stop accepted' ]]
@@ -137,7 +140,7 @@ wait "$driver"
 driver=
 [[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/alpha.sock" ]]
 [[ $("$cli" list) == $'beta\trunning' ]]
-output=$(timeout 5 "$cli" attach session beta --input $'finish\n')
+output=$(timeout 5 "$cli" attach beta --input $'finish\n')
 [[ $output == *"beta pid="* && $output == *"input queued"* ]]
 status=0
 wait "$beta" || status=$?

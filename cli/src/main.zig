@@ -6,7 +6,7 @@ const Attach = @import("Attach.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { attach, attach_route, attach_socket, attach_session, list, stop, completion };
+const Action = enum { attach, list, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -18,68 +18,36 @@ const attach_relations: []const cli.Relation = &.{
     .{ .kind = .conflicts, .option = "drive", .other = "watch" },
     .{ .kind = .conflicts, .option = "drive", .other = "input" },
     .{ .kind = .conflicts, .option = "drive", .other = "resize" },
+    .{ .kind = .conflicts, .option = "remote", .other = "socket" },
+    .{ .kind = .conflicts, .option = "remote", .other = "port" },
+    .{ .kind = .conflicts, .option = "socket", .other = "port" },
+    .{ .kind = .requires, .option = "remote", .other = "config" },
+    .{ .kind = .requires, .option = "config", .other = "remote" },
+    .{ .kind = .requires, .option = "ssh-config", .other = "remote" },
 };
 
 const name_argument: cli.Argument = .{ .name = "NAME", .description = "Local session name" };
 
 const host_commands = [_]G.Command{ .{
     .name = "attach",
-    .description = "Read or watch snapshots, or submit one input or resize",
+    .description = "Attach to a local session by default, or a named remote with --remote",
     .action = .attach,
     .help_standalone = true,
     .delimiter = .forbidden,
-    .options = &.{ .{
-        .name = "input",
-        .kind = .text,
-        .value_syntax = .literal,
-        .inherited = true,
-        .description = "Queue one literal input chunk; no newline is added",
-    }, .{
-        .name = "resize",
-        .kind = .text,
-        .value_name = "ROWSxCOLS",
-        .inherited = true,
-        .description = "Resize the current terminal (rows first)",
-    }, .{
-        .name = "watch",
-        .inherited = true,
-        .description = "Stay attached for read-only updates",
-    }, .{
-        .name = "drive",
-        .inherited = true,
-        .description = "Stay attached and forward standard input",
-    } },
-    .relations = attach_relations,
-    .arguments = &.{
-        .{ .name = "IPV4", .description = "Numeric IPv4 address" },
-        .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
+    .options = &.{
+        .{ .name = "remote", .description = "Resolve TARGET through Hopward using --config" },
+        .{ .name = "config", .kind = .text, .description = "Lua route configuration file for --remote" },
+        .{ .name = "ssh-config", .kind = .text, .description = "Optional absolute OpenSSH config file for --remote" },
+        .{ .name = "socket", .description = "Interpret TARGET as an absolute Unix socket path" },
+        .{ .name = "port", .kind = .unsigned, .description = "Interpret TARGET as a numeric IPv4 address with this TCP port" },
+        .{ .name = "input", .kind = .text, .value_syntax = .literal, .description = "Queue one literal input chunk; no newline is added" },
+        .{ .name = "resize", .kind = .text, .value_name = "ROWSxCOLS", .description = "Resize the current terminal (rows first)" },
+        .{ .name = "watch", .description = "Stay attached for read-only updates" },
+        .{ .name = "drive", .description = "Stay attached and forward standard input" },
     },
-    .children = &.{ .{
-        .name = "route",
-        .description = "Attach through a caller-owned route loaded from Lua",
-        .action = .attach_route,
-        .delimiter = .forbidden,
-        .help_standalone = true,
-        .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
-        .options = &.{
-            .{ .name = "config", .kind = .text, .description = "Lua route configuration file" },
-            .{ .name = "ssh-config", .kind = .text, .description = "Optional absolute OpenSSH config file" },
-        },
-    }, .{
-        .name = "socket",
-        .description = "Attach to a same-account Unix socket",
-        .action = .attach_socket,
-        .delimiter = .forbidden,
-        .help_standalone = true,
-        .arguments = &.{.{ .name = "PATH", .description = "Absolute Unix socket pathname" }},
-    }, .{
-        .name = "session",
-        .description = "Attach by local session name",
-        .action = .attach_session,
-        .delimiter = .forbidden,
-        .help_standalone = true,
-        .arguments = &.{name_argument},
-    } },
+    .relations = attach_relations,
+    .arguments = &.{.{ .name = "TARGET", .description = "Local session name unless a transport flag is given" }},
+    .examples = &.{ "howl-session attach work --drive", "howl-session attach lab/session --remote --config routes.lua" },
 }, .{
     .name = "list",
     .description = "List private local sessions and their readiness",
@@ -143,12 +111,11 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .attach_route, .attach_socket, .attach_session => {
+                .attach => {
                     attachFromCli(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.InvalidSessionName => "invalid local session name",
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
-                            error.RouteConfigRequired => "attach route requires --config",
                             error.RouteUnknown => "Hopward does not know that route",
                             error.InvalidRouteConfig => "invalid or unsupported Lua route configuration",
                             error.InvalidPort => "port must be 1 through 65535",
@@ -168,7 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
                         };
                         try reportError(init, "attach", message);
                         return switch (err) {
-                            error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.RouteConfigRequired => 2,
+                            error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath => 2,
                             else => 1,
                         };
                     };
@@ -210,7 +177,6 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-/// Lists bounded socket candidates in name order, probing without attaching.
 fn attachFromCli(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
     const mode: Attach.Mode = if (call.option("resize")) |value| blk: {
         const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
@@ -228,25 +194,23 @@ fn attachFromCli(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer
         .{ .once = .observe };
 
     const value = call.argument(0).?.text;
-    const address: Attach.Address = switch (call.action) {
-        .attach => local: {
-            const port = call.argument(1).?.unsigned;
-            if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
-            const ip = std.Io.net.Ip4Address.parse(value, @intCast(port)) catch return error.InvalidAddress;
-            break :local .{ .local = .{ .tcp = ip } };
-        },
-        .attach_socket => .{ .local = .{ .unix = try Socket.Path.parse(value) } },
-        .attach_session => .{ .local = .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value) } },
-        .attach_route => .{ .remote = .{
+    const address: Attach.Address = if (call.option("remote") != null)
+        .{ .remote = .{
             .name = value,
-            .config = (call.option("config") orelse return error.RouteConfigRequired).text,
+            .config = call.option("config").?.text,
             .ssh_config = if (call.option("ssh-config")) |option| option.text else null,
-        } },
-        .list, .stop, .completion => return error.InvalidAttachAction,
-    };
+        } }
+    else if (call.option("socket") != null)
+        .{ .local = .{ .unix = try Socket.Path.parse(value) } }
+    else if (call.option("port")) |option| tcp: {
+        if (option.unsigned == 0 or option.unsigned > std.math.maxInt(u16)) return error.InvalidPort;
+        const ip = std.Io.net.Ip4Address.parse(value, @intCast(option.unsigned)) catch return error.InvalidAddress;
+        break :tcp .{ .local = .{ .tcp = ip } };
+    } else .{ .local = .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value) } };
     return Attach.attach(init, address, mode, out);
 }
 
+/// Lists bounded socket candidates in name order, probing without attaching.
 fn listSessions(init: std.process.Init, out: *std.Io.Writer) !void {
     const directory = Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), false) catch |err| switch (err) {
         error.FileNotFound => return,

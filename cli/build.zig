@@ -48,9 +48,7 @@ pub fn build(b: *std.Build) void {
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },
-        .{ &.{ "attach", "--help" }, "IPV4" },
-        .{ &.{ "attach", "route", "--help" }, "ROUTE" },
-        .{ &.{ "attach", "socket", "--help" }, "PATH" },
+        .{ &.{ "attach", "--help" }, "--remote" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
         .{ &.{ "completion", "bash" }, "howl-session" },
         .{ &.{ "completion", "fish" }, "howl-session" },
@@ -71,10 +69,20 @@ pub fn build(b: *std.Build) void {
     rejected.expectStdErrMatch("invalid value for SHELL");
     tests.dependOn(&rejected.step);
     const missing_route_config = b.addRunArtifact(cli);
-    missing_route_config.addArgs(&.{ "attach", "route", "lab/session" });
+    missing_route_config.addArgs(&.{ "attach", "lab/session", "--remote" });
     missing_route_config.expectExitCode(2);
-    missing_route_config.expectStdErrMatch("attach route requires --config");
+    missing_route_config.expectStdErrMatch("--config");
     tests.dependOn(&missing_route_config.step);
+    const remote_required = b.addRunArtifact(cli);
+    remote_required.addArgs(&.{ "attach", "work", "--config", "unused.lua" });
+    remote_required.expectExitCode(2);
+    remote_required.expectStdErrMatch("--remote");
+    tests.dependOn(&remote_required.step);
+    const conflicting_transport = b.addRunArtifact(cli);
+    conflicting_transport.addArgs(&.{ "attach", "work", "--remote", "--config", "unused.lua", "--socket" });
+    conflicting_transport.expectExitCode(2);
+    conflicting_transport.expectStdErrMatch("--socket");
+    tests.dependOn(&conflicting_transport.step);
     const rejected_serve = b.addRunArtifact(cli);
     rejected_serve.addArg("serve");
     rejected_serve.expectExitCode(2);
