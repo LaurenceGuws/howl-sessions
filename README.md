@@ -180,13 +180,8 @@ be driven or watched independently. Session management does not require new Lua 
 
 ## Local lifecycle and inventory
 
-Run the default server in the foreground, then use **ls**, **new**,
-**attach --drive**, or **stop** from another shell. `howl-session new`
-starts one more terminal in the existing session and prints its ID.
-It uses the server's startup command, not client-supplied argv, and shares
-the 16-terminal cap with startup. The CLI targets only the default local
-socket; configured listeners and TCP don't accept creation. If the
-receipt is lost, check `ls` before retrying. Closing the attachment leaves the server
+Run the default server in the foreground, then use **ls**, **attach --drive**,
+or **stop** from another shell. Closing the attachment leaves the server
 and child running. **stop** asks that server to shut down even while another
 client is watching. It does not run a PID-file kill.
 
@@ -203,6 +198,20 @@ lookup name without affecting attachments, and `session rm NAME` to remove
 an empty session. A nonempty session is refused. A session created explicitly
 can remain empty; the bootstrap session still retires on its last terminal.
 The server exits when it has no sessions left.
+
+Within a session:
+
+    howl-session session terminal ls NAME
+    howl-session session terminal new NAME
+    howl-session session terminal rename NAME ID LABEL
+    howl-session session terminal rm NAME ID
+
+`new` uses the server's startup command and prints the created terminal ID.
+It shares the 16-terminal cap with startup. `rename` sets a shared tab label,
+not a new identity; pass an empty string to restore the latest VT title or
+tab number. `rm` closes only the selected terminal and its child, and never
+targets a terminal in another session. These commands address the default
+local server; on a lost acknowledgment, check `ls` before retrying.
 
 Inventory lists the selected server's sessions, stable terminal IDs, and
 effective tab captions in order. **--label** on server startup sets a

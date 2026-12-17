@@ -440,9 +440,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     const manage = self.named_management and self.listener.endpoint == .unix;
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
-    const create = manage and std.mem.startsWith(u8, &Protocol.manage_new, prefix);
     const change = manage and std.mem.startsWith(u8, &Protocol.Change.request_tag, prefix);
-    if (kind == null and !status and !stop and !create and !inventory and !change) {
+    if (kind == null and !status and !stop and !inventory and !change) {
         self.closeHello(slot);
         return false;
     }
@@ -465,20 +464,12 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         hello.reply = reply;
         hello.received = 0;
         const request = Protocol.Change.decode(&hello.bytes) catch {
-            reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = Protocol.Change.Result.invalid.encode();
+            reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = (Protocol.Change.Result{ .status = .invalid }).encode();
             return false;
         };
-        reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = self.applyChange(request).encode();
-        return false;
-    }
-    if (create) {
-        const reply = self.allocator.alloc(u8, @sizeOf(Protocol.NewTerminal.Bytes)) catch {
-            self.closeHello(slot);
-            return false;
-        };
-        hello.reply = reply;
-        hello.received = 0;
-        reply[0..@sizeOf(Protocol.NewTerminal.Bytes)].* = (try self.newTerminal()).encode();
+        var result: Protocol.Change.Result = .{ .status = .ok };
+        result.status = try self.applyChange(request, &result.created);
+        reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = result.encode();
         return false;
     }
     if (status or stop) {
@@ -513,7 +504,7 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     return false;
 }
 
-fn applyChange(self: *Server, request: Protocol.Change) Protocol.Change.Result {
+fn applyChange(self: *Server, request: Protocol.Change, created: *u64) !Protocol.Change.Status {
     const name = Socket.SessionName.parse(request.session) catch return .invalid;
     if (request.kind == .session_new) {
         self.sessions.create(self.allocator, name) catch |err| return switch (err) {
@@ -526,26 +517,42 @@ fn applyChange(self: *Server, request: Protocol.Change) Protocol.Change.Result {
     }
     const index = self.sessions.find(name.slice()) orelse return .session_missing;
     const session = &self.sessions.items.items[index];
-    if (request.kind == .session_rename) {
-        const next = Socket.SessionName.parse(request.value) catch return .invalid;
-        if (self.sessions.find(next.slice())) |other| if (other != index) return .session_occupied;
-        session.name = next;
-    } else {
-        if (session.terminals.items.len != 0) return .session_not_empty;
-        if (!self.sessions.remove(self.allocator, name.slice())) return .session_missing;
+    switch (request.kind) {
+        .session_rename => {
+            const next = Socket.SessionName.parse(request.value) catch return .invalid;
+            if (self.sessions.find(next.slice())) |other| if (other != index) return .session_occupied;
+            session.name = next;
+        },
+        .session_remove => {
+            if (session.terminals.items.len != 0) return .session_not_empty;
+            if (!self.sessions.remove(self.allocator, name.slice())) return .session_missing;
+        },
+        .terminal_new => return self.openTerminal(session, created),
+        .terminal_rename => {
+            const caption = Protocol.Inventory.Caption.parse(request.value) catch return .invalid;
+            for (session.terminals.items) |*entry| {
+                if (@backingInt(entry.id) != request.terminal) continue;
+                entry.label = caption;
+                return .ok;
+            }
+            return .terminal_missing;
+        },
+        .terminal_remove => {
+            if (!session.remove(self.allocator, @fromBackingInt(request.terminal))) return .terminal_missing;
+        },
+        .session_new => return .invalid,
     }
     return .ok;
 }
 
-fn newTerminal(self: *Server) !Protocol.NewTerminal {
-    const index = self.sessions.find("default") orelse return .failed;
-    const session = &self.sessions.items.items[index];
-    if (session.terminals.items.len == max_terminals_per_session) return .limit;
-    const result: Protocol.NewTerminal = launched: {
+fn openTerminal(self: *Server, session: *Session, created: *u64) !Protocol.Change.Status {
+    if (session.terminals.items.len == max_terminals_per_session) return .terminal_limit;
+    const result: Protocol.Change.Status = launched: {
         self.wake.restoreBeforeSpawn();
         defer self.wake.blockAfterSpawn();
-        const entry = self.sessions.startTerminal(self.allocator, session.name, self.startup) catch break :launched .failed;
-        break :launched .{ .created = @backingInt(entry.id) };
+        const entry = self.sessions.startTerminal(self.allocator, session.name, self.startup) catch break :launched .terminal_start_failed;
+        created.* = @backingInt(entry.id);
+        break :launched .ok;
     };
     // A concurrent exit can lose its notification while the mask is restored.
     // Recheck all PTYs, including on failed exec, before returning to poll.

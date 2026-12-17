@@ -72,7 +72,8 @@ fi
 exec {dev_fd}>&-
 
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
-printf 'HS\x07\x0f' >&"$dev_fd"
+padding=$(printf '%130s' '')
+printf 'HS\x07\x11\x04\x07default%b' "${padding// /\\000}" >&"$dev_fd"
 if IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd"; then
     echo 'TCP unexpectedly acknowledged a new terminal' >&2
     exit 1
@@ -101,7 +102,7 @@ status=0
 output=$("$cli" attach 2>&1) || status=$?
 [[ $status == 1 && $output == *"local private server is not available"* ]]
 status=0
-output=$("$cli" new 2>&1) || status=$?
+output=$("$cli" session terminal new default 2>&1) || status=$?
 [[ $status == 1 && $output == *"local private server is not available"* ]]
 printf 'return {servers={beta="unix://%s/howl-sessions/beta.sock"}}\n' "$XDG_RUNTIME_DIR" > "$client_config"
 terminal_program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 9;; title-only) printf "\033]2;%s updated\007" "$1";; *) printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line";; esac; done'
@@ -306,7 +307,7 @@ driver=$!
 wait_for_text "$fixture_dir/drive.log" 'pid=[0-9]+ mask=[0-9a-f]+ ready'
 first=$(grep -m1 -Eo 'pid=[0-9]+' "$fixture_dir/drive.log")
 mask=$(grep -m1 -Eo 'mask=[0-9a-f]+' "$fixture_dir/drive.log")
-[[ $("$cli" new) == 2 ]]
+[[ $("$cli" session terminal new default) == 2 ]]
 [[ $("$cli" ls) == $'default\n  1\tterm1\n  2\tterm2' ]]
 "$cli" attach --terminal 2 --watch >"$fixture_dir/watch.log" 2>&1 &
 watcher=$!
@@ -329,11 +330,11 @@ mv -- "$fixture_dir/child" "$fixture_dir/child.off"
 printf '#!/howl-sessions-smoke-no-such-interpreter\n' >"$fixture_dir/child"
 chmod 700 "$fixture_dir/child"
 status=0
-output=$(timeout 5 "$cli" new 2>&1) || status=$?
+output=$(timeout 5 "$cli" session terminal new default 2>&1) || status=$?
 [[ $status == 1 && $output == *"no terminal created"* ]]
 [[ $("$cli" ls) == $'default\n  1\tterm1' ]]
 mv -- "$fixture_dir/child.off" "$fixture_dir/child"
-[[ $("$cli" new) == 3 ]]
+[[ $("$cli" session terminal new default) == 3 ]]
 [[ $("$cli" ls) == $'default\n  1\tterm1\n  3\tterm2' ]]
 printf '%s\n' still-driving >&"$drive_input"
 wait_for_text "$fixture_dir/drive.log" "$first value=still-driving"
@@ -351,7 +352,7 @@ timeout -k 3 30 "$server" --terminals 16 -- /usr/bin/bash --noprofile --norc -c 
 alpha=$!
 wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 status=0
-output=$(timeout 5 "$cli" new 2>&1) || status=$?
+output=$(timeout 5 "$cli" session terminal new default 2>&1) || status=$?
 [[ $status == 1 && $output == *"terminal limit; no terminal created"* ]]
 [[ $("$cli" ls | grep -c $'^  [0-9]*\t') == 16 ]]
 [[ $("$cli" stop) == 'local server: stop accepted' ]]
@@ -390,3 +391,49 @@ wait "$alpha" || status=$?
 alpha=
 [[ $status == 19 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
 echo 'session CRUD: conflicts refused, live session renamed, final empty-session removal acknowledged'
+
+timeout -k 3 30 "$server" -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ scope >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+[[ $("$cli" session new work) == work ]]
+[[ -z $("$cli" session terminal ls work) ]]
+[[ $("$cli" session terminal new work) == 2 ]]
+[[ $("$cli" session terminal rename work 2 Build) == 2 ]]
+[[ $("$cli" session terminal ls work) == $'  2\t1 · Build' ]]
+[[ $("$cli" ls) == *$'work\n  2\t1 · Build' ]]
+status=0
+output=$("$cli" session terminal rm default 2 2>&1) || status=$?
+[[ $status == 1 && $output == *"not found in that session"* ]]
+status=0
+output=$("$cli" session terminal ls absent 2>&1) || status=$?
+[[ $status == 1 && $output == *"session not found"* ]]
+[[ $("$cli" session terminal rename work 2 '') == 2 ]]
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" session terminal ls work)
+    if [[ $output == $'  2\t1 · scope title' ]]; then break; fi
+    sleep .025
+done
+[[ $output == $'  2\t1 · scope title' ]]
+"$cli" attach --terminal 2 --watch >"$fixture_dir/watch.log" 2>&1 &
+watcher=$!
+wait_for_text "$fixture_dir/watch.log" 'scope pid=[0-9]+ ready'
+[[ $("$cli" session rename work studio) == studio ]]
+kill -0 "$watcher"
+[[ $("$cli" session terminal ls studio) == $'  2\t1 · scope title' ]]
+[[ $("$cli" session terminal rm studio 2) == 2 ]]
+wait "$watcher"
+watcher=
+[[ -z $("$cli" session terminal ls studio) ]]
+[[ $("$cli" session rm studio) == studio ]]
+status=0
+output=$("$cli" attach --terminal 2 2>&1) || status=$?
+[[ $status == 1 && $output == *"terminal ID not found"* ]]
+output=$("$cli" attach --terminal 1 --input $'still-here\n')
+[[ $output == *"input queued"* ]]
+[[ $("$cli" stop) == 'local server: stop accepted' ]]
+wait "$alpha"
+alpha=
+status=0
+output=$("$cli" new 2>&1) || status=$?
+[[ $status == 2 ]]
+echo 'terminal CRUD: scoped reads and writes, rename/clear visible, isolated removal and retired top-level new'

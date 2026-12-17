@@ -43,69 +43,26 @@ pub const manage_status = [4]u8{ 'H', 'S', version, 9 };
 pub const manage_stop = [4]u8{ 'H', 'S', version, 10 };
 /// One receipt; for stop it means the request was accepted.
 pub const manage_ack = [4]u8{ 'H', 'S', version, 11 };
-/// Starts one terminal from the server's startup command, with no client payload.
-pub const manage_new = [4]u8{ 'H', 'S', version, 15 };
-
-/// Exactly one local creation receipt. A refusal never names a terminal.
-pub const NewTerminal = union(enum) {
-    created: u64,
-    limit,
-    failed,
-
-    /// Tag, result code, and big-endian ID (zero on refusal).
-    pub const Bytes = [13]u8;
-    const tag = [4]u8{ 'H', 'S', version, 16 };
-
-    /// Encodes the authoritative creation outcome.
-    pub fn encode(self: NewTerminal) Bytes {
-        var bytes: Bytes = undefined;
-        bytes[0..4].* = tag;
-        bytes[4] = switch (self) {
-            .created => 0,
-            .limit => 1,
-            .failed => 2,
-        };
-        std.mem.writeInt(u64, bytes[5..13], if (self == .created) self.created else 0, .big);
-        return bytes;
-    }
-
-    /// Rejects unknown outcomes and IDs inconsistent with the result.
-    pub fn decode(bytes: *const Bytes) !NewTerminal {
-        if (!std.mem.eql(u8, bytes[0..4], &tag)) return error.InvalidNewReply;
-        const id = std.mem.readInt(u64, bytes[5..13], .big);
-        return switch (bytes[4]) {
-            0 => if (id != 0) .{ .created = id } else error.InvalidNewReply,
-            1 => if (id == 0) .limit else error.InvalidNewReply,
-            2 => if (id == 0) .failed else error.InvalidNewReply,
-            else => error.InvalidNewReply,
-        };
-    }
-};
-
-test "creation receipts require an exact ID and outcome pairing" {
-    const created = (NewTerminal{ .created = 257 }).encode();
-    try std.testing.expectEqual(@as(u64, 257), (try NewTerminal.decode(&created)).created);
-    var malformed = (@as(NewTerminal, .limit)).encode();
-    try std.testing.expect(try NewTerminal.decode(&malformed) == .limit);
-    malformed[12] = 1;
-    try std.testing.expectError(error.InvalidNewReply, NewTerminal.decode(&malformed));
-    malformed = (@as(NewTerminal, .failed)).encode();
-    malformed[4] = 0;
-    try std.testing.expectError(error.InvalidNewReply, NewTerminal.decode(&malformed));
-}
-
 /// A single bounded mutation on the owner-private management socket.
 pub const Change = struct {
-    /// Session lifecycle operations.
-    pub const Kind = enum(u8) { session_new = 1, session_rename = 2, session_remove = 3 };
+    /// Session and terminal mutations.
+    pub const Kind = enum(u8) {
+        session_new = 1,
+        session_rename = 2,
+        session_remove = 3,
+        terminal_new = 4,
+        terminal_rename = 5,
+        terminal_remove = 6,
+    };
     /// Fixed admission tag for a Change request.
     pub const request_tag = [4]u8{ 'H', 'S', version, 17 };
-    /// Tag, operation, length-prefixed session, and length-prefixed value.
-    pub const Bytes = [4 + 1 + 1 + 32 + 1 + Inventory.max_caption]u8;
+    /// Tag, operation, length-prefixed session and value, and terminal ID.
+    pub const Bytes = [4 + 1 + 1 + 32 + 1 + Inventory.max_caption + 8]u8;
 
     kind: Kind,
     session: []const u8,
     value: []const u8 = "",
+    terminal: u64 = 0,
 
     /// Encodes without transferring borrowed pointers or uninitialized padding.
     pub fn encode(self: Change) !Bytes {
@@ -118,6 +75,7 @@ pub const Change = struct {
         @memcpy(bytes[6..][0..self.session.len], self.session);
         bytes[38] = @intCast(self.value.len);
         @memcpy(bytes[39..][0..self.value.len], self.value);
+        std.mem.writeInt(u64, bytes[bytes.len - 8 ..][0..8], self.terminal, .big);
         return bytes;
     }
 
@@ -128,12 +86,18 @@ pub const Change = struct {
         const name_len = bytes[5];
         const value_len = bytes[38];
         if (name_len == 0 or name_len > 32 or value_len > Inventory.max_caption) return error.InvalidChange;
-        if ((kind == .session_rename) != (value_len != 0)) return error.InvalidChange;
-        return .{ .kind = kind, .session = bytes[6..][0..name_len], .value = bytes[39..][0..value_len] };
+        const terminal = std.mem.readInt(u64, bytes[bytes.len - 8 ..][0..8], .big);
+        switch (kind) {
+            .session_rename => if (value_len == 0 or terminal != 0) return error.InvalidChange,
+            .session_new, .session_remove, .terminal_new => if (value_len != 0 or terminal != 0) return error.InvalidChange,
+            .terminal_rename => if (terminal == 0) return error.InvalidChange,
+            .terminal_remove => if (value_len != 0 or terminal == 0) return error.InvalidChange,
+        }
+        return .{ .kind = kind, .session = bytes[6..][0..name_len], .value = bytes[39..][0..value_len], .terminal = terminal };
     }
 
-    /// One authoritative receipt; failures never report success.
-    pub const Result = enum(u8) {
+    /// The outcome of one local mutation.
+    pub const Status = enum(u8) {
         ok,
         invalid,
         session_missing,
@@ -141,22 +105,52 @@ pub const Change = struct {
         session_not_empty,
         session_limit,
         failed,
-        const tag = [4]u8{ 'H', 'S', version, 18 };
-        /// Tag and one result byte.
-        pub const Frame = [5]u8;
+        terminal_missing,
+        terminal_limit,
+        terminal_start_failed,
+    };
 
-        /// Encodes the mutation outcome.
+    /// One authoritative receipt; only a created terminal returns an ID.
+    pub const Result = struct {
+        status: Status,
+        created: u64 = 0,
+        const tag = [4]u8{ 'H', 'S', version, 18 };
+        /// Tag, result code, and optional terminal ID.
+        pub const Frame = [13]u8;
+
+        /// Encodes a result with no uninitialized padding.
         pub fn encode(self: Result) Frame {
-            return tag ++ [_]u8{@backingInt(self)};
+            var bytes: Frame = undefined;
+            bytes[0..4].* = tag;
+            bytes[4] = @backingInt(self.status);
+            std.mem.writeInt(u64, bytes[5..13], self.created, .big);
+            return bytes;
         }
 
-        /// Rejects invalid receipts.
-        pub fn decode(bytes: *const Frame) !Result {
+        /// Rejects an outcome inconsistent with the requested operation.
+        pub fn decode(bytes: *const Frame, kind: Kind) !Result {
             if (!std.mem.eql(u8, bytes[0..4], &tag)) return error.InvalidChange;
-            return std.enums.fromInt(Result, bytes[4]) orelse error.InvalidChange;
+            const status = std.enums.fromInt(Status, bytes[4]) orelse return error.InvalidChange;
+            const id = std.mem.readInt(u64, bytes[5..13], .big);
+            if ((kind == .terminal_new and status == .ok) != (id != 0)) return error.InvalidChange;
+            return .{ .status = status, .created = id };
         }
     };
 };
+
+test "local mutation frames reject invalid selectors and creation receipts" {
+    const edit: Change = .{ .kind = .terminal_rename, .session = "work", .terminal = 257 };
+    var request = try edit.encode();
+    const decoded = try Change.decode(&request);
+    try std.testing.expectEqual(@as(u64, 257), decoded.terminal);
+    try std.testing.expectEqualStrings("", decoded.value);
+    @memset(request[request.len - 8 ..], 0);
+    try std.testing.expectError(error.InvalidChange, Change.decode(&request));
+
+    const reply = (Change.Result{ .status = .ok, .created = 257 }).encode();
+    try std.testing.expectEqual(@as(u64, 257), (try Change.Result.decode(&reply, .terminal_new)).created);
+    try std.testing.expectError(error.InvalidChange, Change.Result.decode(&reply, .terminal_remove));
+}
 
 /// Tags used to choose the next bounded message length on a drive socket.
 pub const seen_tag = [4]u8{ 'H', 'S', version, 7 };
@@ -543,8 +537,8 @@ pub const Inventory = struct {
         return length;
     }
 
-    /// Selects an overview or session names from the same inventory.
-    pub const View = enum { all, sessions };
+    /// Selects an overview, names, or the terminal rows in one named session.
+    pub const View = union(enum) { all, sessions, terminals: []const u8 };
 
     /// Validates the entire payload before making any of it visible.
     pub fn write(body: []const u8, view: View, out: *std.Io.Writer) !void {
@@ -561,6 +555,7 @@ pub const Inventory = struct {
 
     fn walk(bytes: []const u8, view: View, out: ?*std.Io.Writer) !void {
         var remaining = bytes;
+        var found = view != .terminals;
         const count = (try take(&remaining, 1))[0];
         if (count > max_sessions) return error.InvalidInventory;
         var ids: [max_sessions * max_terminals]u64 = undefined;
@@ -581,7 +576,9 @@ pub const Inventory = struct {
             }
             const terminals = (try take(&remaining, 1))[0];
             if (terminals > max_terminals) return error.InvalidInventory;
-            if (out) |writer| try writer.print("{s}\n", .{name});
+            const selected = view == .all or (view == .terminals and std.mem.eql(u8, view.terminals, name));
+            found = found or selected;
+            if (out != null and view != .terminals) try out.?.print("{s}\n", .{name});
             for (0..terminals) |index| {
                 const id = std.mem.readInt(u64, (try take(&remaining, 8))[0..8], .big);
                 if (id == 0) return error.InvalidInventory;
@@ -593,7 +590,7 @@ pub const Inventory = struct {
                 const caption_len = (try take(&remaining, 1))[0];
                 const caption = try take(&remaining, caption_len);
                 if (!validCaption(caption)) return error.InvalidInventory;
-                if (out != null and view == .all) {
+                if (out != null and selected) {
                     const writer = out.?;
                     if (caption.len == 0)
                         try writer.print("  {d}\tterm{d}\n", .{ id, index + 1 })
@@ -603,6 +600,7 @@ pub const Inventory = struct {
             }
         }
         if (remaining.len != 0) return error.InvalidInventory;
+        if (!found) return error.SessionMissing;
     }
 };
 

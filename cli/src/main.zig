@@ -7,7 +7,7 @@ const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { attach, ls, new, session_ls, session_new, session_rename, session_remove, stop, completion };
+const Action = enum { attach, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -28,7 +28,16 @@ const server_options = [_]cli.Option{
 };
 
 const session_name: cli.Argument = .{ .name = "NAME", .description = "Session name" };
+const terminal_id: cli.Argument = .{ .name = "ID", .description = "Numeric terminal ID from ls" };
+const terminal_commands = [_]G.Command{
+    .{ .name = "ls", .description = "List terminals in a session", .action = .terminal_ls, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
+    .{ .name = "new", .description = "Start another terminal in a session", .action = .terminal_new, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
+    .{ .name = "rename", .description = "Set the shared caption; pass an empty string to clear it", .action = .terminal_rename, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, terminal_id, .{ .name = "LABEL", .description = "Shared terminal caption" } } },
+    .{ .name = "rm", .description = "Close a terminal and its child", .action = .terminal_remove, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, terminal_id } },
+};
+
 const session_commands = [_]G.Command{
+    .{ .name = "terminal", .description = "Manage terminals inside a session", .children = &terminal_commands },
     .{ .name = "ls", .description = "List session names on the local server", .action = .session_ls, .delimiter = .forbidden, .help_standalone = true },
     .{ .name = "new", .description = "Create an empty session", .action = .session_new, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
     .{ .name = "rename", .description = "Rename a session without moving its terminals", .action = .session_rename, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, .{ .name = "NEW_NAME", .description = "Replacement session name" } } },
@@ -63,12 +72,6 @@ const host_commands = [_]G.Command{ .{
     .name = "session",
     .description = "Manage sessions on the local server",
     .children = &session_commands,
-}, .{
-    .name = "new",
-    .description = "Open another terminal on the local server",
-    .action = .new,
-    .delimiter = .forbidden,
-    .help_standalone = true,
 }, .{
     .name = "stop",
     .description = "Request shutdown of the local foreground server",
@@ -126,10 +129,12 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .ls, .session_ls => {
+                .attach, .ls, .session_ls, .terminal_ls => {
                     runOnServer(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
+                            error.SessionMissing => "session not found; run session ls",
+                            error.InvalidSessionName => "expected a valid session name",
                             error.UnknownServer => "unknown server in client Lua config",
                             error.InvalidServerConfig => "invalid server URI or Lua client config",
                             error.ServerConfigMissing => "client Lua config not found",
@@ -153,50 +158,54 @@ pub fn main(init: std.process.Init) !u8 {
                             error.DisplayStalled => "display stopped draining the final view",
                             else => @errorName(err),
                         };
-                        try reportError(init, @tagName(call.action), message);
+                        try reportError(init, switch (call.action) {
+                            .session_ls => "session ls",
+                            .terminal_ls => "session terminal ls",
+                            else => @tagName(call.action),
+                        }, message);
                         return switch (err) {
-                            error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
+                            error.InvalidSessionName, error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
                             else => 1,
                         };
                     };
                 },
-                .session_new, .session_rename, .session_remove => {
+                .session_new, .session_rename, .session_remove, .terminal_new, .terminal_rename, .terminal_remove => {
                     const action = switch (call.action) {
                         .session_new => "session new",
                         .session_rename => "session rename",
                         .session_remove => "session rm",
+                        .terminal_new => "session terminal new",
+                        .terminal_rename => "session terminal rename",
+                        .terminal_remove => "session terminal rm",
                         else => return 2,
                     };
-                    changeSession(init, call) catch |err| {
+                    const id = changeLocal(init, call) catch |err| {
                         try reportError(init, action, switch (err) {
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
                             error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available",
-                            error.InvalidChange => "expected a valid session name",
+                            error.InvalidChange => "invalid session name or terminal caption",
+                            error.InvalidTerminalId => "expected a nonzero decimal terminal ID from ls",
                             error.SessionMissing => "session not found; run session ls",
                             error.SessionOccupied => "session name already exists",
                             error.SessionNotEmpty => "session still has terminals; close them first",
                             error.SessionLimit => "server is at its session limit",
-                            error.ChangeOutcomeUnknown => "acknowledgment missing; check session ls before retrying",
+                            error.TerminalMissing => "terminal ID not found in that session",
+                            error.TerminalLimit => "session is at its terminal limit; no terminal created",
+                            error.TerminalStartFailed => "server could not start its configured command; no terminal created",
+                            error.ChangeOutcomeUnknown => "acknowledgment missing; check ls before retrying",
                             error.ChangeFailed => "server could not apply the change",
                             else => @errorName(err),
                         });
-                        return if (err == error.InvalidChange) 2 else 1;
+                        return switch (err) {
+                            error.InvalidChange, error.InvalidTerminalId => 2,
+                            else => 1,
+                        };
                     };
-                    try writer.print("{s}\n", .{if (call.argument(1)) |value| value.text else call.argument(0).?.text});
-                },
-                .new => {
-                    const id = newTerminal(init) catch |err| {
-                        try reportError(init, "new", switch (err) {
-                            error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
-                            error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available",
-                            error.TerminalLimit => "session is at its terminal limit; no terminal created",
-                            error.TerminalStartFailed => "server could not start its configured command; no terminal created",
-                            error.NewOutcomeUnknown => "creation acknowledgment missing; check ls before retrying",
-                            else => @errorName(err),
-                        });
-                        return 1;
-                    };
-                    try writer.print("{d}\n", .{id});
+                    switch (call.action) {
+                        .terminal_new, .terminal_rename, .terminal_remove => try writer.print("{d}\n", .{id}),
+                        .session_rename => try writer.print("{s}\n", .{call.argument(1).?.text}),
+                        else => try writer.print("{s}\n", .{call.argument(0).?.text}),
+                    }
                 },
                 .stop => {
                     const name = if (call.argument(0)) |value| value.text else null;
@@ -233,7 +242,11 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
-    const mode: Attach.Mode = if (call.action == .ls or call.action == .session_ls)
+    const mode: Attach.Mode = if (call.action == .terminal_ls) mode: {
+        const name = call.argument(0).?.text;
+        if (name.len == 0) return error.InvalidSessionName;
+        break :mode .{ .inventory = .{ .terminals = name } };
+    } else if (call.action == .ls or call.action == .session_ls)
         .{ .inventory = if (call.action == .ls) .all else .sessions }
     else if (call.option("resize")) |value| blk: {
         const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
@@ -250,16 +263,10 @@ fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) 
     else
         .{ .once = .observe };
 
-    const server = if (call.argument(0)) |value| value.text else null;
+    const server = if (call.action != .terminal_ls and call.argument(0) != null) call.argument(0).?.text else null;
     const config = if (call.option("config")) |value| value.text else null;
     const ssh_config = if (call.option("ssh-config")) |value| value.text else null;
-    const terminal: ?u64 = if (call.option("terminal")) |value| blk: {
-        if (value.text.len == 0) return error.InvalidTerminalId;
-        for (value.text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidTerminalId;
-        const id = std.fmt.parseUnsigned(u64, value.text, 10) catch return error.InvalidTerminalId;
-        if (id == 0) return error.InvalidTerminalId;
-        break :blk id;
-    } else null;
+    const terminal = if (call.option("terminal")) |value| try parseTerminalId(value.text) else null;
     return Attach.attach(init, try Config.select(init, server, config), ssh_config, mode, terminal, out);
 }
 
@@ -270,28 +277,47 @@ fn localPath(init: std.process.Init) !Socket.Path {
     };
 }
 
-fn newTerminal(init: std.process.Init) !u64 {
-    return Client.newTerminal(try localPath(init), try Socket.Deadline.start(3000));
+fn parseTerminalId(text: []const u8) !u64 {
+    if (text.len == 0) return error.InvalidTerminalId;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidTerminalId;
+    const id = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidTerminalId;
+    if (id == 0) return error.InvalidTerminalId;
+    return id;
 }
 
-fn changeSession(init: std.process.Init, call: G.Invocation) !void {
+fn changeLocal(init: std.process.Init, call: G.Invocation) !u64 {
     const request: Client.Protocol.Change = .{
         .kind = switch (call.action) {
             .session_new => .session_new,
             .session_rename => .session_rename,
             .session_remove => .session_remove,
+            .terminal_new => .terminal_new,
+            .terminal_rename => .terminal_rename,
+            .terminal_remove => .terminal_remove,
             else => return error.InvalidChange,
         },
         .session = call.argument(0).?.text,
-        .value = if (call.argument(1)) |value| value.text else "",
+        .terminal = switch (call.action) {
+            .terminal_rename, .terminal_remove => try parseTerminalId(call.argument(1).?.text),
+            else => 0,
+        },
+        .value = switch (call.action) {
+            .session_rename => call.argument(1).?.text,
+            .terminal_rename => call.argument(2).?.text,
+            else => "",
+        },
     };
-    return switch (try Client.change(try localPath(init), request, try Socket.Deadline.start(3000))) {
-        .ok => {},
+    const result = try Client.change(try localPath(init), request, try Socket.Deadline.start(3000));
+    return switch (result.status) {
+        .ok => if (request.kind == .terminal_new) result.created else request.terminal,
         .invalid => error.InvalidChange,
         .session_missing => error.SessionMissing,
         .session_occupied => error.SessionOccupied,
         .session_not_empty => error.SessionNotEmpty,
         .session_limit => error.SessionLimit,
+        .terminal_missing => error.TerminalMissing,
+        .terminal_limit => error.TerminalLimit,
+        .terminal_start_failed => error.TerminalStartFailed,
         .failed => error.ChangeFailed,
     };
 }

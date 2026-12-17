@@ -291,3 +291,13 @@ refuses nonempty sessions. Explicit empty sessions remain addressable after
 the bootstrap PTYs exit. The server drains pending receipts before exiting
 when its final session is removed. All mutations stay on account-private
 management sockets.
+
+## Manage terminals inside their session
+
+Retire the ambiguous top-level creation verb and its obsolete wire tag.
+Use `session terminal ls/new/rename/rm` with an explicit session name.
+Terminal mutation also verifies the ID belongs to that session. Rename only
+changes the shared optional label; clearing it uses the current VT title
+and tab position. Removing a terminal detaches its peer and closes its own
+child without affecting other terminals or named sessions. Keep the same
+bounded local mutation lane and inventory source.
