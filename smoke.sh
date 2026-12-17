@@ -359,3 +359,34 @@ wait "$alpha"
 alpha=
 [[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
 echo 'creation refused at 16 live terminals'
+
+timeout -k 3 30 "$server" -- /usr/bin/bash --noprofile --norc -c 'IFS= read -r ignored; exit 19' >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+[[ $("$cli" session ls) == default ]]
+[[ $("$cli" session new work) == work ]]
+[[ $("$cli" session ls) == $'default\nwork' ]]
+status=0
+output=$("$cli" session new work 2>&1) || status=$?
+[[ $status == 1 && $output == *"already exists"* ]]
+status=0
+output=$("$cli" session rename default work 2>&1) || status=$?
+[[ $status == 1 && $output == *"already exists"* ]]
+status=0
+output=$("$cli" session rm default 2>&1) || status=$?
+[[ $status == 1 && $output == *"still has terminals"* ]]
+[[ $("$cli" session rename default live) == live ]]
+[[ $("$cli" ls) == $'live\n  1\tterm1\nwork' ]]
+"$cli" attach --terminal 1 --input $'exit\n' >/dev/null
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" session ls)
+    if [[ $output == work ]]; then break; fi
+    sleep .025
+done
+[[ $output == work ]]
+[[ $("$cli" session rm work) == work ]]
+status=0
+wait "$alpha" || status=$?
+alpha=
+[[ $status == 19 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+echo 'session CRUD: conflicts refused, live session renamed, final empty-session removal acknowledged'

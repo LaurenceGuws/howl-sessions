@@ -12,7 +12,7 @@ const hello_capacity = 4;
 const Hello = struct {
     fd: linux.fd_t,
     deadline: Socket.Deadline,
-    bytes: Protocol.Attach.Bytes = undefined,
+    bytes: [@sizeOf(Protocol.Change.Bytes)]u8 = undefined,
     received: usize = 0,
     reply: ?[]u8 = null,
 };
@@ -52,6 +52,7 @@ const TerminalId = enum(u64) { _ };
 
 const Session = struct {
     name: Socket.SessionName,
+    keep_empty: bool = false,
     terminals: std.ArrayList(Entry) = .empty,
 
     const Entry = struct {
@@ -142,7 +143,7 @@ const Sessions = struct {
 
     fn remove(self: *Sessions, allocator: std.mem.Allocator, name: []const u8) bool {
         const index = self.find(name) orelse return false;
-        var session = self.items.swapRemove(index);
+        var session = self.items.orderedRemove(index);
         session.deinit(allocator);
         return true;
     }
@@ -254,7 +255,9 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     const hello_fds = fds[3..][0..hello_capacity];
     var end: usize = 3 + hello_capacity;
 
-    for (self.sessions.items.items) |*session| {
+    var session_index: usize = 0;
+    while (session_index < self.sessions.items.items.len) {
+        const session = &self.sessions.items.items[session_index];
         var index: usize = 0;
         while (index < session.terminals.items.len) {
             const entry = &session.terminals.items[index];
@@ -290,19 +293,31 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
             end += 2;
             index += 1;
         }
+        if (session.terminals.items.len == 0 and !session.keep_empty) {
+            var retired = self.sessions.items.orderedRemove(session_index);
+            retired.deinit(self.allocator);
+        } else session_index += 1;
     }
-    if (end == 3 + hello_capacity) return .{ .finished = self.last_exit };
+    const finishing = self.sessions.items.items.len == 0;
+    if (finishing) fds[2] = disabled;
+    var replies_pending = false;
     for (&self.hellos, hello_fds) |*slot, *observed| {
         observed.* = disabled;
         const hello = slot.* orelse continue;
+        if (finishing and hello.reply == null) {
+            self.closeHello(slot);
+            continue;
+        }
         const limit = try hello.deadline.remaining();
         if (limit == 0) {
             self.closeHello(slot);
             continue;
         }
         wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
+        replies_pending = replies_pending or hello.reply != null;
         observed.* = .{ .fd = hello.fd, .events = if (hello.reply == null) linux.POLL.IN else linux.POLL.OUT };
     }
+    if (finishing and !replies_pending) return .{ .finished = self.last_exit };
     switch (linux.errno(linux.poll(&fds, end, wait_ms))) {
         .SUCCESS => {},
         .INTR => return .more,
@@ -397,7 +412,12 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     }
     if (ready & linux.POLL.IN == 0) return false;
 
-    const end: usize = if (hello.received < 4) 4 else hello.bytes.len;
+    const end: usize = if (hello.received < 4)
+        4
+    else if (std.mem.eql(u8, hello.bytes[0..4], &Protocol.Change.request_tag))
+        @sizeOf(Protocol.Change.Bytes)
+    else
+        @sizeOf(Protocol.Attach.Bytes);
     const suffix = hello.bytes[hello.received..end];
     const count = linux.recvfrom(hello.fd, suffix.ptr, suffix.len, 0, null, null);
     switch (linux.errno(count)) {
@@ -421,7 +441,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
     const create = manage and std.mem.startsWith(u8, &Protocol.manage_new, prefix);
-    if (kind == null and !status and !stop and !create and !inventory) {
+    const change = manage and std.mem.startsWith(u8, &Protocol.Change.request_tag, prefix);
+    if (kind == null and !status and !stop and !create and !inventory and !change) {
         self.closeHello(slot);
         return false;
     }
@@ -433,6 +454,21 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
             return false;
         };
         hello.received = 0;
+        return false;
+    }
+    if (change) {
+        if (hello.received != @sizeOf(Protocol.Change.Bytes)) return false;
+        const reply = self.allocator.alloc(u8, @sizeOf(Protocol.Change.Result.Frame)) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        hello.reply = reply;
+        hello.received = 0;
+        const request = Protocol.Change.decode(&hello.bytes) catch {
+            reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = Protocol.Change.Result.invalid.encode();
+            return false;
+        };
+        reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = self.applyChange(request).encode();
         return false;
     }
     if (create) {
@@ -452,8 +488,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         self.closeHello(slot);
         return stop and written == Protocol.manage_ack.len;
     }
-    if (hello.received != hello.bytes.len) return false;
-    const request = Protocol.Attach.decode(kind.?, &hello.bytes);
+    if (hello.received != @sizeOf(Protocol.Attach.Bytes)) return false;
+    const request = Protocol.Attach.decode(kind.?, hello.bytes[0..@sizeOf(Protocol.Attach.Bytes)]);
     const entry = self.sessions.select(request.terminal) orelse {
         hello.reply = self.allocator.dupe(u8, &Protocol.terminal_missing) catch {
             self.closeHello(slot);
@@ -477,8 +513,33 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     return false;
 }
 
+fn applyChange(self: *Server, request: Protocol.Change) Protocol.Change.Result {
+    const name = Socket.SessionName.parse(request.session) catch return .invalid;
+    if (request.kind == .session_new) {
+        self.sessions.create(self.allocator, name) catch |err| return switch (err) {
+            error.SessionNameOccupied => .session_occupied,
+            error.SessionLimit => .session_limit,
+            else => .failed,
+        };
+        self.sessions.items.items[self.sessions.items.items.len - 1].keep_empty = true;
+        return .ok;
+    }
+    const index = self.sessions.find(name.slice()) orelse return .session_missing;
+    const session = &self.sessions.items.items[index];
+    if (request.kind == .session_rename) {
+        const next = Socket.SessionName.parse(request.value) catch return .invalid;
+        if (self.sessions.find(next.slice())) |other| if (other != index) return .session_occupied;
+        session.name = next;
+    } else {
+        if (session.terminals.items.len != 0) return .session_not_empty;
+        if (!self.sessions.remove(self.allocator, name.slice())) return .session_missing;
+    }
+    return .ok;
+}
+
 fn newTerminal(self: *Server) !Protocol.NewTerminal {
-    const session = &self.sessions.items.items[0];
+    const index = self.sessions.find("default") orelse return .failed;
+    const session = &self.sessions.items.items[index];
     if (session.terminals.items.len == max_terminals_per_session) return .limit;
     const result: Protocol.NewTerminal = launched: {
         self.wake.restoreBeforeSpawn();
@@ -829,7 +890,7 @@ test "terminal positions compact without moving or reusing identities" {
     defer allocator.free(inventory);
     var output: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&output);
-    try Protocol.Inventory.write(inventory[@sizeOf(Protocol.Inventory.ReplyHeader)..], &writer);
+    try Protocol.Inventory.write(inventory[@sizeOf(Protocol.Inventory.ReplyHeader)..], .all, &writer);
     try std.testing.expectEqualStrings("work\n  10\t1 · Build\nlab\n  11\tterm1\n", writer.buffered());
     try std.testing.expect(current.find(independent.id) == null);
     try std.testing.expect(sessions.remove(allocator, work.slice()));

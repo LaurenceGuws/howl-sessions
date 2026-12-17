@@ -282,3 +282,12 @@ original signal mask; after launch the reactor restores its mask and
 checks every PTY for exits that raced the launch. The current PTY package
 confirms exec synchronously, not by waiting for the program to become
 interactive. Arbitrary client commands and routed creation remain out of scope.
+
+## Give sessions their own management commands
+
+The local session commands list, create, rename and remove sessions. Create
+starts empty, rename preserves the terminal IDs and live peers, and remove
+refuses nonempty sessions. Explicit empty sessions remain addressable after
+the bootstrap PTYs exit. The server drains pending receipts before exiting
+when its final session is removed. All mutations stay on account-private
+management sockets.

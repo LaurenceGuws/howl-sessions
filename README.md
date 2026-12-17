@@ -176,8 +176,7 @@ The foreground entrypoint bootstraps one session with one or more terminals.
 Omitting `--terminal` selects the first live terminal in session order.
 When a child exits, its terminal is removed after output and any final
 watch view drain. The remaining tabs compact without changing IDs and can
-be driven or watched independently. Multiple sessions are not exposed yet.
-No new Lua keys are required.
+be driven or watched independently. Session management does not require new Lua keys.
 
 ## Local lifecycle and inventory
 
@@ -197,6 +196,13 @@ Name those endpoints explicitly with unix URIs to inspect or attach to
 them; neither command scans their directory. **stop NAME** still addresses
 that exact local development socket. A duplicate name is refused before
 starting a child, and no socket owned by another process is reclaimed.
+
+Use `howl-session session ls` for the local session names, `session new NAME`
+to create an empty session, `session rename NAME NEW_NAME` to change its
+lookup name without affecting attachments, and `session rm NAME` to remove
+an empty session. A nonempty session is refused. A session created explicitly
+can remain empty; the bootstrap session still retires on its last terminal.
+The server exits when it has no sessions left.
 
 Inventory lists the selected server's sessions, stable terminal IDs, and
 effective tab captions in order. **--label** on server startup sets a

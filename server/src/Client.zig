@@ -150,15 +150,26 @@ pub fn newTerminal(path: Socket.Path, deadline: Socket.Deadline) !u64 {
     };
 }
 
+/// Sends one local mutation and refuses to infer success from disconnect.
+pub fn change(path: Socket.Path, request: Protocol.Change, deadline: Socket.Deadline) !Protocol.Change.Result {
+    const bytes = try request.encode();
+    const fd = try connect(.{ .unix = path }, deadline);
+    defer Socket.close(fd);
+    try writeAll(fd, deadline, &bytes);
+    var receipt: Protocol.Change.Result.Frame = undefined;
+    readAll(fd, deadline, &receipt) catch return error.ChangeOutcomeUnknown;
+    return Protocol.Change.Result.decode(&receipt) catch error.ChangeOutcomeUnknown;
+}
+
 /// Reads one server inventory without creating a terminal attachment.
-pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, out: *std.Io.Writer) !void {
+pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, view: Protocol.Inventory.View, out: *std.Io.Writer) !void {
     try writeAll(fd, deadline, &Protocol.Inventory.request);
     var header: Protocol.Inventory.ReplyHeader = undefined;
     try readAll(fd, deadline, &header);
     const body = try allocator.alloc(u8, try Protocol.Inventory.decodeLength(&header));
     defer allocator.free(body);
     try readAll(fd, deadline, body);
-    try Protocol.Inventory.write(body, out);
+    try Protocol.Inventory.write(body, view, out);
 }
 
 fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Protocol.HeaderBytes) !Snapshot {

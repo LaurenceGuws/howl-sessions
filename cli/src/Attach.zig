@@ -7,7 +7,7 @@ const Config = @import("Config.zig");
 const Socket = Client.Socket;
 
 /// Choose a single one-shot action, a read-only watch, or duplex drive.
-pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory };
+pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory: Client.Protocol.Inventory.View };
 
 /// Connects once and owns the transport until the chosen attach mode returns.
 pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, terminal: ?u64, out: *std.Io.Writer) !void {
@@ -53,7 +53,7 @@ fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline,
     const allocator = init.gpa;
     switch (mode) {
         .drive => return Drive.run(init, fd, terminal, deadline),
-        .inventory => return Client.writeInventory(allocator, fd, deadline, out),
+        .inventory => |view| return Client.writeInventory(allocator, fd, deadline, view, out),
         .watch => {
             var stream = try Client.Watch.open(fd, terminal, deadline);
             while (try stream.next(allocator)) |snapshot| {

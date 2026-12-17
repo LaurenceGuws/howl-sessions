@@ -94,6 +94,70 @@ test "creation receipts require an exact ID and outcome pairing" {
     try std.testing.expectError(error.InvalidNewReply, NewTerminal.decode(&malformed));
 }
 
+/// A single bounded mutation on the owner-private management socket.
+pub const Change = struct {
+    /// Session lifecycle operations.
+    pub const Kind = enum(u8) { session_new = 1, session_rename = 2, session_remove = 3 };
+    /// Fixed admission tag for a Change request.
+    pub const request_tag = [4]u8{ 'H', 'S', version, 17 };
+    /// Tag, operation, length-prefixed session, and length-prefixed value.
+    pub const Bytes = [4 + 1 + 1 + 32 + 1 + Inventory.max_caption]u8;
+
+    kind: Kind,
+    session: []const u8,
+    value: []const u8 = "",
+
+    /// Encodes without transferring borrowed pointers or uninitialized padding.
+    pub fn encode(self: Change) !Bytes {
+        if (self.session.len == 0 or self.session.len > 32 or self.value.len > Inventory.max_caption)
+            return error.InvalidChange;
+        var bytes: Bytes = @splat(0);
+        bytes[0..4].* = request_tag;
+        bytes[4] = @backingInt(self.kind);
+        bytes[5] = @intCast(self.session.len);
+        @memcpy(bytes[6..][0..self.session.len], self.session);
+        bytes[38] = @intCast(self.value.len);
+        @memcpy(bytes[39..][0..self.value.len], self.value);
+        return bytes;
+    }
+
+    /// Bounds the decoded views to the admitted frame.
+    pub fn decode(bytes: *const Bytes) !Change {
+        if (!std.mem.eql(u8, bytes[0..4], &request_tag)) return error.InvalidChange;
+        const kind = std.enums.fromInt(Kind, bytes[4]) orelse return error.InvalidChange;
+        const name_len = bytes[5];
+        const value_len = bytes[38];
+        if (name_len == 0 or name_len > 32 or value_len > Inventory.max_caption) return error.InvalidChange;
+        if ((kind == .session_rename) != (value_len != 0)) return error.InvalidChange;
+        return .{ .kind = kind, .session = bytes[6..][0..name_len], .value = bytes[39..][0..value_len] };
+    }
+
+    /// One authoritative receipt; failures never report success.
+    pub const Result = enum(u8) {
+        ok,
+        invalid,
+        session_missing,
+        session_occupied,
+        session_not_empty,
+        session_limit,
+        failed,
+        const tag = [4]u8{ 'H', 'S', version, 18 };
+        /// Tag and one result byte.
+        pub const Frame = [5]u8;
+
+        /// Encodes the mutation outcome.
+        pub fn encode(self: Result) Frame {
+            return tag ++ [_]u8{@backingInt(self)};
+        }
+
+        /// Rejects invalid receipts.
+        pub fn decode(bytes: *const Frame) !Result {
+            if (!std.mem.eql(u8, bytes[0..4], &tag)) return error.InvalidChange;
+            return std.enums.fromInt(Result, bytes[4]) orelse error.InvalidChange;
+        }
+    };
+};
+
 /// Tags used to choose the next bounded message length on a drive socket.
 pub const seen_tag = [4]u8{ 'H', 'S', version, 7 };
 /// One receipt identifying the exact attachment and displayed revision.
@@ -479,10 +543,13 @@ pub const Inventory = struct {
         return length;
     }
 
+    /// Selects an overview or session names from the same inventory.
+    pub const View = enum { all, sessions };
+
     /// Validates the entire payload before making any of it visible.
-    pub fn write(body: []const u8, out: *std.Io.Writer) !void {
-        try walk(body, null);
-        try walk(body, out);
+    pub fn write(body: []const u8, view: View, out: *std.Io.Writer) !void {
+        try walk(body, view, null);
+        try walk(body, view, out);
     }
 
     fn take(body: *[]const u8, count: usize) ![]const u8 {
@@ -492,7 +559,7 @@ pub const Inventory = struct {
         return bytes;
     }
 
-    fn walk(bytes: []const u8, out: ?*std.Io.Writer) !void {
+    fn walk(bytes: []const u8, view: View, out: ?*std.Io.Writer) !void {
         var remaining = bytes;
         const count = (try take(&remaining, 1))[0];
         if (count > max_sessions) return error.InvalidInventory;
@@ -526,7 +593,8 @@ pub const Inventory = struct {
                 const caption_len = (try take(&remaining, 1))[0];
                 const caption = try take(&remaining, caption_len);
                 if (!validCaption(caption)) return error.InvalidInventory;
-                if (out) |writer| {
+                if (out != null and view == .all) {
+                    const writer = out.?;
                     if (caption.len == 0)
                         try writer.print("  {d}\tterm{d}\n", .{ id, index + 1 })
                     else
@@ -542,15 +610,15 @@ test "inventory rejects truncated and unsafe metadata before writing anything" {
     var buf: [128]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const missing_caption = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 2, 'x' };
-    try std.testing.expectError(error.InvalidInventory, Inventory.write(&missing_caption, &out));
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&missing_caption, .all, &out));
     try std.testing.expectEqual(@as(usize, 0), out.end);
     const unsafe = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 1, 27 };
-    try std.testing.expectError(error.InvalidInventory, Inventory.write(&unsafe, &out));
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&unsafe, .all, &out));
     try std.testing.expectEqual(@as(usize, 0), out.end);
     const duplicate = [_]u8{ 1, 1, 's', 2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0 };
-    try std.testing.expectError(error.InvalidInventory, Inventory.write(&duplicate, &out));
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&duplicate, .all, &out));
     try std.testing.expectEqual(@as(usize, 0), out.end);
     const plain = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 0 };
-    try Inventory.write(&plain, &out);
+    try Inventory.write(&plain, .all, &out);
     try std.testing.expectEqualStrings("s\n  9\tterm1\n", out.buffered());
 }
