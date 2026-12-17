@@ -4,7 +4,7 @@ const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
 const Terminal = @import("session_terminal");
-const Config = @import("Config.zig");
+const Config = @import("session_config");
 
 const row_bytes = 32;
 const Frame = [8 + row_bytes]u8;
@@ -23,14 +23,14 @@ peer: ?Peer = null,
 
 /// Binds an explicit IPv4 address and port for a preexisting terminal.
 /// Port zero asks the OS to choose a free port.
-pub fn init(terminal: *Terminal, endpoint: std.Io.net.Ip4Address) !Server {
+pub fn init(terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
     const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
     const listener: linux.fd_t = @intCast(opened);
     errdefer close(listener);
     var address: linux.sockaddr.in = .{
-        .port = std.mem.nativeToBig(u16, endpoint.port),
-        .addr = @bitCast(endpoint.bytes),
+        .port = std.mem.nativeToBig(u16, bind_address.port),
+        .addr = @bitCast(bind_address.bytes),
     };
     // zig-audit: acknowledge ptr_cast
     // reason: Linux expects a generic sockaddr pointer with the exact sockaddr.in storage and length passed here.
@@ -52,13 +52,22 @@ pub fn deinit(self: *Server) void {
     self.* = undefined;
 }
 
+/// Result of one service turn, including a caller-owned shutdown wake.
+pub const Turn = enum { more, stop };
+
+/// Reports the actual bound IPv4 endpoint, including the port selected by the OS.
+pub fn endpoint(self: *const Server) std.Io.net.Ip4Address {
+    return .{ .bytes = @bitCast(self.address.addr), .port = std.mem.bigToNative(u16, self.address.port) };
+}
+
 /// One bounded readiness turn. Terminal work does not require a socket event.
-pub fn step(self: *Server, timeout_ms: i32) !void {
+pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     var fds = [_]linux.pollfd{
         try self.terminal.pollMaster(),
         .{ .fd = self.wake.fd, .events = linux.POLL.IN },
         .{ .fd = self.listener, .events = linux.POLL.IN },
         .{ .fd = -1, .events = 0 },
+        .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN },
     };
     if (self.peer) |peer| fds[3] = .{
         .fd = peer.fd,
@@ -66,10 +75,13 @@ pub fn step(self: *Server, timeout_ms: i32) !void {
     };
     switch (linux.errno(linux.poll(&fds, fds.len, timeout_ms))) {
         .SUCCESS => {},
-        .INTR => return,
+        .INTR => return .more,
         else => return error.PollFailed,
     }
 
+    if (fds[4].revents & linux.POLL.IN != 0) return .stop;
+    if (fds[4].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
+        return error.ShutdownDescriptorFailed;
     try self.wake.service(self.terminal, fds[1].revents);
     try self.terminal.serviceMaster(fds[0].revents);
     self.servicePeer(fds[3].revents);
@@ -78,6 +90,7 @@ pub fn step(self: *Server, timeout_ms: i32) !void {
     if (listening & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
         return error.ListenerClosed;
     if (listening & linux.POLL.IN != 0) try self.accept();
+    return .more;
 }
 
 fn accept(self: *Server) !void {
@@ -184,7 +197,7 @@ test "loopback reconnect observes the same child after canonical progress while 
 
     for (0..120) |_| {
         if (loop.peer == null) break;
-        try loop.step(25);
+        try stepTest(&loop);
     }
     try std.testing.expect(loop.peer == null);
     try std.testing.expect(terminal.child_exit == null);
@@ -205,7 +218,7 @@ test "loopback reconnect observes the same child after canonical progress while 
     try terminal.queueInput("finish\n");
     for (0..120) |_| {
         if (terminal.output_closed and terminal.child_exit != null) break;
-        try loop.step(25);
+        try stepTest(&loop);
     }
     try std.testing.expect(terminal.output_closed);
     try std.testing.expectEqual(@as(?Terminal.ChildExit, .{ .code = 7 }), terminal.child_exit);
@@ -231,7 +244,7 @@ fn receiveFrame(loop: *Server, fd: linux.fd_t) !Frame {
         const bytes = frame[received..][0..@min(3, frame.len - received)];
         const n = linux.recvfrom(fd, bytes.ptr, bytes.len, 0, null, null);
         switch (linux.errno(n)) {
-            .AGAIN, .INTR => try loop.step(25),
+            .AGAIN, .INTR => try stepTest(loop),
             .SUCCESS => {
                 if (n == 0) return error.UnexpectedPeerEof;
                 received += n;
@@ -256,7 +269,7 @@ fn waitForRow(loop: *Server, prefix: []const u8) !void {
         if (match) for (prefix.len..row_bytes) |index| {
             if (view.cellAt(0, @intCast(index)) == ';') return;
         };
-        try loop.step(25);
+        try stepTest(loop);
     }
     return error.RowTimeout;
 }
@@ -264,4 +277,8 @@ fn waitForRow(loop: *Server, prefix: []const u8) !void {
 fn parsePid(bytes: []const u8) !u32 {
     const end = std.mem.indexOfScalar(u8, bytes, ';') orelse return error.MissingPidTerminator;
     return std.fmt.parseInt(u32, bytes[0..end], 10);
+}
+
+fn stepTest(server: *Server) !void {
+    try std.testing.expectEqual(Turn.more, try server.step(25, null));
 }

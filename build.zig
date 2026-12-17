@@ -22,21 +22,22 @@ pub fn build(b: *std.Build) void {
         .root_module = terminal,
     });
 
-    const server = b.addTest(.{
-        .name = "session-server",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/Server.zig"),
-            .target = target,
-            .optimize = optimize,
-            .single_threaded = true,
-        }),
-    });
-    server.root_module.addImport("session_terminal", terminal);
     const lua = b.dependency("lua_mod", .{
         .target = target,
         .optimize = optimize,
     }).module("lua");
-    server.root_module.addImport("lua_mod", lua);
+    const config = b.createModule(.{ .root_source_file = b.path("src/Config.zig"), .target = target, .optimize = optimize });
+    config.addImport("lua_mod", lua);
+    const config_tests = b.addTest(.{ .name = "session-config", .root_module = config });
+    const server = b.createModule(.{
+        .root_source_file = b.path("src/Server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    server.addImport("session_terminal", terminal);
+    server.addImport("session_config", config);
+    const server_tests = b.addTest(.{ .name = "session-server", .root_module = server });
 
     const cli = b.addExecutable(.{
         .name = "howl-session",
@@ -44,12 +45,16 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .single_threaded = true,
         }),
     });
     cli.root_module.addImport("cli", b.dependency("cli_mod", .{
         .target = target,
         .optimize = optimize,
     }).module("cli"));
+    cli.root_module.addImport("session_terminal", terminal);
+    cli.root_module.addImport("session_server", server);
+    cli.root_module.addImport("session_config", config);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const manifest = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
         .gpa = b.allocator,
@@ -70,12 +75,14 @@ pub fn build(b: *std.Build) void {
     audit.setCwd(b.path("."));
     const check = b.step("check", "Compile the terminal tests and audit owned Zig");
     check.dependOn(&integration.step);
-    check.dependOn(&server.step);
+    check.dependOn(&server_tests.step);
+    check.dependOn(&config_tests.step);
     check.dependOn(&audit.step);
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the terminal integration tests");
     tests.dependOn(&b.addRunArtifact(integration).step);
-    tests.dependOn(&b.addRunArtifact(server).step);
+    tests.dependOn(&b.addRunArtifact(server_tests).step);
+    tests.dependOn(&b.addRunArtifact(config_tests).step);
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },
@@ -99,5 +106,22 @@ pub fn build(b: *std.Build) void {
     rejected.expectExitCode(2);
     rejected.expectStdErrMatch("invalid value for SHELL");
     tests.dependOn(&rejected.step);
+    const configs = b.addWriteFiles();
+    const local_config = configs.add("local.lua", "return {listen={host='127.0.0.1',port=0}}");
+    const external_config = configs.add("external.lua", "return {listen={host='0.0.0.0',port=0}}");
+    const foreground = b.addRunArtifact(cli);
+    foreground.addArgs(&.{ "serve", "--config" });
+    foreground.addFileArg(local_config);
+    foreground.addArgs(&.{ "--", "/usr/bin/bash", "--noprofile", "--norc", "-c", "test \"$1\" = --version && test -z \"$2\" && exit 7; exit 91", "_", "--version", "" });
+    foreground.expectStdOutMatch("listening 127.0.0.1:");
+    foreground.expectExitCode(7);
+    tests.dependOn(&foreground.step);
+    const external = b.addRunArtifact(cli);
+    external.addArgs(&.{ "serve", "--config" });
+    external.addFileArg(external_config);
+    external.addArgs(&.{ "--", "/path/that/must/not/be/launched" });
+    external.expectStdErrMatch("non-loopback listening requires peer authentication");
+    external.expectExitCode(2);
+    tests.dependOn(&external.step);
     b.default_step = check;
 }

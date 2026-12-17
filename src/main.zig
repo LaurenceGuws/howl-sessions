@@ -1,17 +1,31 @@
-//! Offline command-line entry point. Runtime actions are only added with their owners.
+//! Howl Sessions command grammar and foreground dispatch.
 const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
+const Foreground = @import("Foreground.zig");
 
-const Action = enum { completion };
+const Action = enum { completion, serve };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
-const limits: cli.Limits = .{ .tokens = 8, .bytes = 4096 };
+const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 
 const root: G.Command = .{
     .name = "howl-session",
     .description = "Howl Sessions",
-    .children = &.{.{
+    .children = &.{ .{
+        .name = "serve",
+        .description = "Run one terminal in the foreground using Lua config",
+        .action = .serve,
+        .forward = true,
+        .help_standalone = true,
+        .options = &.{.{
+            .name = "config",
+            .kind = .text,
+            .required = true,
+            .description = "Startup Lua config path",
+        }},
+        .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
+    }, .{
         .name = "completion",
         .description = "Generate a sourceable shell completion script",
         .action = .completion,
@@ -22,10 +36,10 @@ const root: G.Command = .{
             .description = "Native shell adapter",
             .choices = cli.enumChoices(Shell),
         }},
-    }},
+    } },
 };
 
-/// Runs the one product grammar for help, version, discovery, and completion.
+/// Dispatches the shared grammar and foreground server.
 pub fn main(init: std.process.Init) !u8 {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -56,6 +70,25 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
+                .serve => {
+                    const config = call.option("config").?.text;
+                    return Foreground.serve(init, config, call.forwarded, writer) catch |err| {
+                        const err_file = std.Io.File.stderr();
+                        var buffer: [1024]u8 = undefined;
+                        var stderr = err_file.writer(init.io, &buffer);
+                        const message = switch (err) {
+                            error.AbsoluteProgramRequired => "provide an absolute program path after --",
+                            error.ExternalBindRequiresPeerAuthentication => "non-loopback listening requires peer authentication",
+                            else => @errorName(err),
+                        };
+                        try stderr.interface.print("howl-session serve: {s}\n", .{message});
+                        try stderr.interface.flush();
+                        return switch (err) {
+                            error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication => 2,
+                            else => 1,
+                        };
+                    };
+                },
                 .completion => switch (call.argument(0).?.asEnum(Shell).?) {
                     .bash => try cli.shell.writeBash(root.name, writer),
                     .fish => try cli.shell.writeFish(root.name, writer),

@@ -5,6 +5,26 @@ const Lua = @import("lua_mod");
 
 listen: std.Io.net.Ip4Address,
 
+/// Reads one bounded regular config file; never waits for a FIFO writer.
+pub fn read(io: std.Io, path: []const u8) !Config {
+    const cwd = std.Io.Dir.cwd();
+    const fd = try std.posix.openat(cwd.handle, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    }, 0);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.ConfigNotRegularFile;
+    var source: [64 * 1024 + 1]u8 = undefined;
+    if (stat.size >= source.len) return error.InvalidConfigSize;
+    const length = try file.readPositionalAll(io, &source, 0);
+    if (length != stat.size) return error.ConfigChanged;
+    return parse(source[0..length]);
+}
+
 /// Validates one config before any listener exists. Port zero is permitted.
 pub fn parse(source: []const u8) !Config {
     var vm: Lua = undefined;

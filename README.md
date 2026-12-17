@@ -35,15 +35,22 @@ The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
     return { listen = { host = "127.0.0.1", port = 0 } }
 
 There is no implicit endpoint or DNS lookup. Literal non-loopback addresses are
-accepted as config data. Only the synthetic test binds a socket today. The Lua
+accepted as config data; the foreground command refuses them until peer
+authentication is implemented. The Lua
 VM exposes no standard libraries or host I/O to config, is budgeted, and
 closes before bind. The published lua-mod dependency owns protected execution,
 budgets, and typed table iteration; src/Config.zig owns the Sessions schema.
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
-It exposes help, version, grammar discovery and shell completion now; it does
-not advertise server or client commands before their runtime exists.
+It exposes help, version, grammar discovery and shell completion, plus:
+
+    zig-out/bin/howl-session serve --config server.lua -- /usr/bin/bash
+
+The command prints its actual endpoint and runs a single child in the
+foreground. It exits with the child's status after draining output.
+SIGINT/SIGTERM close the listener and release the child. A connection gets
+only the current one-row development snapshot; no peer input is accepted.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
