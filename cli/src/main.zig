@@ -7,7 +7,7 @@ const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { show, send, resize, input_run, input_status, input_cancel, ls, session_new, session_rename, session_remove, terminal_new, terminal_rename, terminal_remove, stop, completion };
+const Action = enum { show, scrollback_get, send, resize, input_run, input_status, input_cancel, ls, session_new, session_rename, session_remove, terminal_new, terminal_rename, terminal_remove, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -40,6 +40,17 @@ const terminal_commands = [_]G.Command{
     .{ .name = "rm", .description = "Close a terminal and its child", .action = .terminal_remove, .delimiter = .forbidden, .help_standalone = true, .options = &plan_options },
 };
 
+const scrollback_commands = [_]G.Command{.{
+    .name = "get",
+    .description = "Print recently scrolled-off rows as text",
+    .action = .scrollback_get,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .options = &(terminal_options ++ [_]cli.Option{
+        .{ .name = "lines", .kind = .unsigned, .description = "Maximum rows (default 100, max 256)" },
+    }),
+}};
+
 const host_commands = [_]G.Command{ .{
     .name = "show",
     .description = "Print the terminal's current visible screen once",
@@ -47,6 +58,10 @@ const host_commands = [_]G.Command{ .{
     .help_standalone = true,
     .delimiter = .forbidden,
     .options = &terminal_options,
+}, .{
+    .name = "scrollback",
+    .description = "Read retained terminal output",
+    .children = &scrollback_commands,
 }, .{
     .name = "send",
     .description = "Send one literal input chunk and print its receipt",
@@ -158,7 +173,7 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .show, .send, .resize, .ls => {
+                .show, .scrollback_get, .send, .resize, .ls => {
                     runOnServer(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
@@ -176,6 +191,10 @@ pub fn main(init: std.process.Init) !u8 {
                             error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
                             error.SocketPeerNotOwner => "the socket peer is not running as this account",
                             error.AttachTimedOut => "server did not complete the attach handshake in time",
+                            error.InvalidScrollbackLines => "--lines must be between 1 and 256",
+                            error.ScrollbackAlternateScreen => "primary scrollback is unavailable while the alternate screen is active",
+                            error.ScrollbackUnixRequired => "scrollback requires an account-private Unix server",
+                            error.ScrollbackTooLarge => "scrollback exceeds 64 KiB; request fewer rows with --lines",
                             error.InvalidTerminalId => "--terminal requires a nonzero decimal ID from ls",
                             error.TerminalMissing => "terminal not found in the selected session; run ls again",
                             error.InvalidInputSize => "input must be 1 through 4096 bytes",
@@ -186,9 +205,9 @@ pub fn main(init: std.process.Init) !u8 {
                             error.ControlFailed => "server could not apply the request",
                             else => @errorName(err),
                         };
-                        try reportError(init, @tagName(call.action), message);
+                        try reportError(init, if (call.action == .scrollback_get) "scrollback get" else @tagName(call.action), message);
                         return switch (err) {
-                            error.InvalidSessionName, error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
+                            error.InvalidSessionName, error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidScrollbackLines, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
                             else => 1,
                         };
                     };
@@ -285,6 +304,14 @@ fn selectedServer(call: G.Invocation) ?[]const u8 {
 fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
     const mode: Connect.Mode = switch (call.action) {
         .ls => .{ .inventory = if (call.option("session")) |value| .{ .terminals = value.text } else .sessions },
+        .scrollback_get => scrollback: {
+            const session = call.option("session").?.text;
+            const name = try Socket.SessionName.parse(session);
+            const terminal = try parseTerminalId(call.option("terminal").?.text);
+            const lines = if (call.option("lines")) |value| value.unsigned else Client.Protocol.Scrollback.default_lines;
+            if (lines == 0 or lines > Client.Protocol.Scrollback.max_lines) return error.InvalidScrollbackLines;
+            break :scrollback .{ .scrollback = .{ .session = session[0..name.len], .terminal = terminal, .lines = @intCast(lines) } };
+        },
         .show, .send, .resize => once: {
             const session = call.option("session").?.text;
             const name = try Socket.SessionName.parse(session);

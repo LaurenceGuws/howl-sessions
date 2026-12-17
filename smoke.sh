@@ -24,7 +24,7 @@ export XDG_CONFIG_HOME="$PWD/$fixture_dir/client"
 mkdir -p "$XDG_CONFIG_HOME/howl-sessions"
 client_config="$XDG_CONFIG_HOME/howl-sessions/config.lua"
 socket="$XDG_RUNTIME_DIR/howl-sessions/.server.sock"
-program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 19;; title) printf "\033]2;%s updated\007" "$1";; size) printf "kernel:%s\n" "$(/usr/bin/stty size)";; *) printf "pid=%s value=%s\n" "$BASHPID" "$line";; esac; done'
+program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 19;; history) for ((i=1;i<=310;i++)); do printf "history-%03d\n" "$i"; done; printf "scroll-ready\n";; alt) printf "\033[?1049halternate-ready";; primary) printf "\033[?1049l";; title) printf "\033]2;%s updated\007" "$1";; size) printf "kernel:%s\n" "$(/usr/bin/stty size)";; *) printf "pid=%s value=%s\n" "$BASHPID" "$line";; esac; done'
 
 wait_for_text() {
     local path=$1 pattern=$2 attempt
@@ -116,11 +116,39 @@ output=$("$cli" show -s studio -t 1 2>&1) || status=$?
 [[ $("$cli" ls) == default && $("$cli" ls -s default) == '  1  1 · Build' ]]
 echo 'one-shot CLI: both sessions use ID 1; input, resize, label, rename and removal stay scoped'
 
+[[ $("$cli" new history) == history ]]
+[[ $("$cli" term new -s history) == 1 ]]
+expect_view ready -s history -t 1 >/dev/null
+[[ -z $("$cli" scrollback get -s history -t 1) ]]
+"$cli" send -s history -t 1 --input $'history\n' >/dev/null
+expect_view 'scroll-ready' -s history -t 1 >/dev/null
+output=$("$cli" scrollback get -s history -t 1 --lines 256)
+[[ $(wc -l <<<"$output") == 256 && $output != *history-001* && $output != *history-310* ]]
+[[ $(grep -c '^history-[0-9][0-9][0-9]$' <<<"$output") == 256 ]]
+[[ -z $("$cli" scrollback get -s default -t 1) ]]
+log_tail=$("$cli" scrollback get -s history -t 1 --lines 3)
+[[ "$log_tail" == "$(tail -n 3 <<<"$output")" ]]
+status=0
+output=$("$cli" scrollback get -s history -t 1 --lines 0 2>&1) || status=$?
+[[ $status == 2 && $output == *"between 1 and 256"* ]]
+"$cli" send -s history -t 1 --input $'alt\n' >/dev/null
+expect_view 'alternate-ready' -s history -t 1 >/dev/null
+status=0
+output=$("$cli" scrollback get -s history -t 1 2>&1) || status=$?
+[[ $status == 1 && $output == *"alternate screen is active"* ]]
+"$cli" send -s history -t 1 --input $'primary\n' >/dev/null
+expect_view 'scroll-ready' -s history -t 1 >/dev/null
+[[ $("$cli" scrollback get -s history -t 1 --lines 3) == "$log_tail" ]]
+"$cli" term rm -s history -t 1 >/dev/null
+"$cli" rm history >/dev/null
+echo 'scrollback: past rows only, ordered tail, eviction, terminal isolation and alternate-screen refusal'
+
 timeout -k 3 15 "$server" --name beta -- /usr/bin/bash --noprofile --norc -c "$program" _ beta >"$fixture_dir/beta.log" 2>&1 &
 beta=$!
 wait_for_text "$fixture_dir/beta.log" '^listening unix:'
 printf 'return {servers={beta="unix://%s/howl-sessions/beta.sock"}}\n' "$XDG_RUNTIME_DIR" >"$client_config"
 expect_view 'beta pid=' -s beta -t 1 --server beta >/dev/null
+[[ -z $("$cli" scrollback get --server beta -s beta -t 1) ]]
 "$cli" send -s beta -t 1 --server beta --input $'title\n' >/dev/null
 for ((attempt=0;attempt<120;attempt++)); do
     output=$("$cli" ls --server beta -s beta)
@@ -160,12 +188,15 @@ IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd" 2>/dev/null || status=$?
 [[ $status == 1 && -z $wrong_receipt ]]
 exec {dev_fd}>&-
 expect_view 'routed pid=' -s default -t 1 --server lab >/dev/null
+status=0
+output=$("$cli" scrollback get --server lab -s default -t 1 2>&1) || status=$?
+[[ $status == 1 && $output == *"account-private Unix server"* ]]
 "$cli" send -s default -t 1 --server lab --input $'finish\n' >/dev/null
 status=0
 wait "$alpha" || status=$?
 alpha=
 [[ $status == 19 ]]
-echo 'named Unix and TCP routes preserve scoped reads; TCP management stays refused'
+echo 'named Unix and TCP routes preserve scoped reads; TCP management and scrollback stay refused'
 
 
 # Keep the creation failure and capacity checks independent of the old

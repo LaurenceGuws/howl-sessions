@@ -40,6 +40,85 @@ pub const Attach = struct {
     }
 };
 
+/// Read-only tail of retained primary-screen rows. Never acquires an attachment.
+pub const Scrollback = struct {
+    /// Identifies a read-only scrollback request.
+    pub const request_tag = [4]u8{ 'H', 'S', version, 21 };
+    /// Identifies its fixed response header.
+    pub const reply_tag = [4]u8{ 'H', 'S', version, 22 };
+    /// Terminal selector followed by a big-endian line count.
+    pub const Bytes = [@sizeOf(Attach.Bytes) + 2]u8;
+    /// Reply tag, status, and big-endian payload size.
+    pub const Reply = [9]u8;
+    /// Upper bound on a requested tail in rows.
+    pub const max_lines = 256;
+    /// Number of rows requested by default by the CLI.
+    pub const default_lines = 100;
+    /// Maximum size of one plain-text reply body.
+    pub const max_bytes = 64 * 1024;
+    /// Result of reading the selected terminal’s primary history.
+    pub const Status = enum(u8) { ok, alternate, too_large, unix_required };
+
+    session: []const u8,
+    terminal: u64,
+    lines: u16,
+
+    /// Encodes one scoped selector and bounded line count.
+    pub fn encode(self: Scrollback) !Bytes {
+        if (self.lines == 0 or self.lines > max_lines) return error.InvalidScrollbackLines;
+        var bytes: Bytes = undefined;
+        bytes[0..@sizeOf(Attach.Bytes)].* = try (Attach{ .kind = .once, .session = self.session, .terminal = self.terminal }).encode();
+        bytes[0..4].* = request_tag;
+        std.mem.writeInt(u16, bytes[@sizeOf(Attach.Bytes)..], self.lines, .big);
+        return bytes;
+    }
+
+    /// Validates incoming framing and borrows the session name.
+    pub fn decode(bytes: *const Bytes) !Scrollback {
+        if (!std.mem.eql(u8, bytes[0..4], &request_tag)) return error.InvalidScrollback;
+        const target = try Attach.decode(.once, bytes[0..@sizeOf(Attach.Bytes)]);
+        const lines = std.mem.readInt(u16, bytes[@sizeOf(Attach.Bytes)..], .big);
+        if (lines == 0 or lines > max_lines) return error.InvalidScrollbackLines;
+        return .{ .session = target.session, .terminal = target.terminal, .lines = lines };
+    }
+
+    /// Encodes the response header without allocating.
+    pub fn reply(status: Status, len: u32) Reply {
+        var bytes: Reply = undefined;
+        bytes[0..4].* = reply_tag;
+        bytes[4] = @backingInt(status);
+        std.mem.writeInt(u32, bytes[5..9], len, .big);
+        return bytes;
+    }
+
+    /// Validates status and size before the client allocates the body.
+    pub fn replyLength(bytes: *const Reply) !u32 {
+        if (!std.mem.eql(u8, bytes[0..4], &reply_tag)) return error.InvalidScrollback;
+        const status = std.enums.fromInt(Status, bytes[4]) orelse return error.InvalidScrollback;
+        const len = std.mem.readInt(u32, bytes[5..9], .big);
+        if (len > max_bytes or (status != .ok and len != 0)) return error.InvalidScrollback;
+        return switch (status) {
+            .ok => len,
+            .alternate => error.ScrollbackAlternateScreen,
+            .too_large => error.ScrollbackTooLarge,
+            .unix_required => error.ScrollbackUnixRequired,
+        };
+    }
+};
+
+test "scrollback has separate bounded request and reply tags" {
+    const example: Scrollback = .{ .session = "work", .terminal = 5, .lines = 20 };
+    var bytes = try example.encode();
+    const decoded = try Scrollback.decode(&bytes);
+    try std.testing.expectEqualStrings("work", decoded.session);
+    try std.testing.expectEqual(@as(u64, 5), decoded.terminal);
+    try std.testing.expectEqual(@as(u16, 20), decoded.lines);
+    bytes[bytes.len - 2] = 2;
+    try std.testing.expectError(error.InvalidScrollbackLines, Scrollback.decode(&bytes));
+    try std.testing.expectError(error.InvalidScrollback, Scrollback.replyLength(&Scrollback.reply(.ok, Scrollback.max_bytes + 1)));
+    try std.testing.expectError(error.ScrollbackAlternateScreen, Scrollback.replyLength(&Scrollback.reply(.alternate, 0)));
+}
+
 /// A valid request that did not select a terminal; no attachment was issued.
 pub const terminal_missing = [4]u8{ 'H', 'S', version, 14 };
 /// Identifies a snapshot on an attachment.

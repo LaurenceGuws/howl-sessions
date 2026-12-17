@@ -78,6 +78,17 @@ added newline, and reports admission rather than command execution.
 `resize` reports only after the PTY and VT both accept the new geometry.
 Neither mutation replays when its receipt is lost.
 
+    hs scrollback get -s work -t 1 --lines 80
+
+**scrollback get** prints rows that already left the primary screen, oldest
+first within the selected tail. Each terminal retains up to 256 rows in
+memory; the command defaults to 100 rows and has a 64 KiB reply limit.
+It takes no attachment and works with account-private Unix servers, including
+named servers reached over SSH. It is refused on the development TCP listener.
+Use **show** for the visible grid. While the alternate screen is active, the
+pinned VT does not expose primary scrollback; the command reports that
+explicitly. This is not raw PTY logging or persistence.
+
 Wire version 8 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
 available to downstream transport clients, but the CLI does not expose them.

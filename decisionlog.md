@@ -382,3 +382,11 @@ without replay. Recovering the forward by hand was the friction. Use
 channel through Hopward. Older notes describe the previous TCP-only wrapper,
 not the Unix form now qualified. No listener, multiplexing, control replay,
 server admission change or new wire message is needed.
+
+## Read scrollback without attaching or recording a second transcript
+
+Expose a separate read for the tail of already-scrolled primary rows in
+the VT's bounded retention. Preserve UTF-8 and visual row order without
+emitting terminal controls. Bound both row count and reply bytes, hold no
+controller slot, and limit history reads to the account-private Unix
+listener. Do not read the alternate bank or imply durable recording.

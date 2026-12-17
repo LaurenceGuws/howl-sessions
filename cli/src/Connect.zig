@@ -9,6 +9,7 @@ const Socket = Client.Socket;
 pub const Mode = union(enum) {
     once: struct { session: []const u8, terminal: u64, action: Client.Action },
     inventory: Client.Protocol.Inventory.View,
+    scrollback: Client.Protocol.Scrollback,
 };
 
 /// Opens and closes the transport around one operation.
@@ -61,6 +62,7 @@ fn runConnected(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.
         (mode.once.action.input.len == 0 or mode.once.action.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
     switch (mode) {
         .inventory => |view| return Client.writeInventory(allocator, fd, deadline, view, out),
+        .scrollback => |request| return Client.writeScrollback(allocator, fd, deadline, request, out),
         .once => |request| {
             const snapshot = try Client.attach(allocator, fd, request.session, request.terminal, request.action, deadline);
             defer snapshot.deinit(allocator);

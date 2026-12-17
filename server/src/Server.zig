@@ -453,6 +453,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         break :plan header_len + len;
     } else if (std.mem.eql(u8, hello.bytes[0..4], &Protocol.Change.request_tag))
         @sizeOf(Protocol.Change.Bytes)
+    else if (std.mem.eql(u8, hello.bytes[0..4], &Protocol.Scrollback.request_tag))
+        @sizeOf(Protocol.Scrollback.Bytes)
     else
         @sizeOf(Protocol.Attach.Bytes);
     const suffix = hello.bytes[hello.received..end];
@@ -474,12 +476,13 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         if (std.mem.startsWith(u8, &Protocol.Attach.tag(candidate), prefix)) break candidate;
     } else null;
     const inventory = std.mem.startsWith(u8, &Protocol.Inventory.request, prefix);
+    const scrollback = std.mem.startsWith(u8, &Protocol.Scrollback.request_tag, prefix);
     const manage = self.named_management and self.listener.endpoint == .unix;
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
     const change = manage and std.mem.startsWith(u8, &Protocol.Change.request_tag, prefix);
     const plan = manage and std.mem.startsWith(u8, &Plan.request_tag, prefix);
-    if (kind == null and !status and !stop and !inventory and !change and !plan) {
+    if (kind == null and !status and !stop and !inventory and !change and !plan and !scrollback) {
         self.closeHello(slot);
         return false;
     }
@@ -487,6 +490,15 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
 
     if (inventory) {
         hello.reply = self.sessions.inventoryFrame(self.allocator) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        hello.received = 0;
+        return false;
+    }
+    if (scrollback) {
+        if (hello.received != @sizeOf(Protocol.Scrollback.Bytes)) return false;
+        hello.reply = self.scrollbackFrame(hello.bytes[0..@sizeOf(Protocol.Scrollback.Bytes)]) catch {
             self.closeHello(slot);
             return false;
         };
@@ -675,6 +687,30 @@ fn openTerminal(self: *Server, session: *Session, created: *u64) !Protocol.Chang
     for (self.sessions.items.items) |*current| for (current.terminals.items) |*entry|
         try entry.terminal.observeChildExit();
     return result;
+}
+
+fn scrollbackFrame(self: *Server, bytes: *const Protocol.Scrollback.Bytes) ![]u8 {
+    const Scrollback = Protocol.Scrollback;
+    const request = try Scrollback.decode(bytes);
+    if (self.listener.endpoint != .unix)
+        return self.allocator.dupe(u8, &Scrollback.reply(.unix_required, 0));
+    const entry = self.sessions.select(request.session, request.terminal) orelse
+        return self.allocator.dupe(u8, &Protocol.terminal_missing);
+    const header_len = @sizeOf(Scrollback.Reply);
+    const buffer = try self.allocator.alloc(u8, header_len + Scrollback.max_bytes);
+    errdefer self.allocator.free(buffer);
+    var out = std.Io.Writer.fixed(buffer[header_len..]);
+    const status: Scrollback.Status = status: {
+        entry.terminal.writeScrollback(request.lines, &out) catch |err| switch (err) {
+            error.ScrollbackAlternateScreen => break :status .alternate,
+            error.WriteFailed => break :status .too_large,
+            else => return err,
+        };
+        break :status .ok;
+    };
+    const length = if (status == .ok) out.end else 0;
+    buffer[0..header_len].* = Scrollback.reply(status, @intCast(length));
+    return self.allocator.realloc(buffer, header_len + length);
 }
 
 fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {

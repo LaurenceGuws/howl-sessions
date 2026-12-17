@@ -3,6 +3,7 @@ const Terminal = @This();
 const std = @import("std");
 const pty = @import("howl_pty");
 const vt = @import("howl_vt");
+const Protocol = @import("Protocol.zig");
 const linux = std.os.linux;
 
 /// Options copied or consumed synchronously when starting a terminal.
@@ -78,6 +79,44 @@ pub fn deinit(self: *Terminal) void {
 /// Borrows the canonical terminal state until its next mutation.
 pub fn observation(self: *const Terminal) *const vt.Terminal.Observation {
     return self.emulator.observation();
+}
+
+/// Projects only rows already scrolled off the primary screen. With the
+/// alternate bank active, the pinned VT does not expose primary history.
+pub fn writeScrollback(self: *const Terminal, lines: u16, out: *std.Io.Writer) !void {
+    const observed = self.observation();
+    const current = observed.semanticView(0);
+    if (current.is_alternate_screen) return error.ScrollbackAlternateScreen;
+    var remaining: u32 = @min(lines, current.history_count);
+    while (remaining != 0) {
+        const view = observed.semanticView(remaining);
+        const rows = @min(@as(u32, view.rows), remaining);
+        for (0..rows) |y| {
+            const row: u16 = @intCast(y);
+            var blanks: usize = 0;
+            for (0..view.cols) |x| {
+                const col: u16 = @intCast(x);
+                const cell = view.cellInfoAt(row, col);
+                if (cell.x != 0 or cell.y != 0) continue;
+                if (cell.codepoint == 0 or cell.attrs.invisible) {
+                    blanks += @max(cell.width, 1);
+                    continue;
+                }
+                try out.splatByteAll(' ', blanks);
+                blanks = 0;
+                var points: [24]u21 = undefined;
+                for (view.cellScalarsAt(row, col, &points)) |point| {
+                    var encoded: [4]u8 = undefined;
+                    const scalar = if (Protocol.safeScalar(point)) point else 0xfffd;
+                    const count = std.unicode.utf8Encode(scalar, &encoded) catch
+                        try std.unicode.utf8Encode(0xfffd, &encoded);
+                    try out.writeAll(encoded[0..count]);
+                }
+            }
+            try out.writeByte('\n');
+        }
+        remaining -= rows;
+    }
 }
 
 /// Copies literal PTY input for the next writable turn. Older VT replies

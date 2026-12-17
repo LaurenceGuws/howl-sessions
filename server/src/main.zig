@@ -126,6 +126,7 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ca
         .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
         .rows = 24,
         .cols = 80,
+        .history_rows = Protocol.Scrollback.max_lines,
     }, label, @intCast(count));
     transferred = true;
     defer server.deinit();

@@ -167,6 +167,24 @@ pub fn inputPlan(allocator: std.mem.Allocator, path: Socket.Path, request: Proto
     return parsed.value;
 }
 
+/// Reads one validated scrollback page without occupying the terminal peer slot.
+pub fn writeScrollback(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, request: Protocol.Scrollback, out: *std.Io.Writer) !void {
+    try writeAll(fd, deadline, &(try request.encode()));
+    var reply: Protocol.Scrollback.Reply = undefined;
+    try readAll(fd, deadline, reply[0..4]);
+    if (std.mem.eql(u8, reply[0..4], &Protocol.terminal_missing)) return error.TerminalMissing;
+    try readAll(fd, deadline, reply[4..]);
+    const body = try allocator.alloc(u8, try Protocol.Scrollback.replyLength(&reply));
+    defer allocator.free(body);
+    try readAll(fd, deadline, body);
+    if ((body.len != 0 and body[body.len - 1] != '\n') or std.mem.count(u8, body, "\n") > request.lines)
+        return error.InvalidScrollback;
+    const utf8 = std.unicode.Utf8View.init(body) catch return error.InvalidScrollback;
+    var points = utf8.iterator();
+    while (points.nextCodepoint()) |point| if (point != '\n' and !Protocol.safeScalar(point)) return error.InvalidScrollback;
+    try out.writeAll(body);
+}
+
 /// Reads one server inventory without creating a terminal attachment.
 pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, view: Protocol.Inventory.View, out: *std.Io.Writer) !void {
     try writeAll(fd, deadline, &Protocol.Inventory.request);
