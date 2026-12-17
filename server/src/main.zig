@@ -18,10 +18,10 @@ const root: G.Command = .{
     .options = &.{
         .{ .name = "config", .kind = .text, .description = "Startup Lua config path" },
         .{ .name = "name", .kind = .text, .description = "Private local session name" },
-        .{ .name = "terminals", .kind = .unsigned, .value_name = "COUNT", .description = "Start 1 to 16 terminals with the same command (default 1)" },
+        .{ .name = "terminals", .kind = .unsigned, .value_name = "COUNT", .description = "Start this many terminals (0 to 16) before accepting commands" },
         .{ .name = "label", .kind = .text, .description = "Shared tab caption for the initial terminal" },
     },
-    .examples = &.{ "howl-session-server -- /usr/bin/bash", "howl-session-server --config server.lua -- /usr/bin/bash" },
+    .examples = &.{ "howl-session-server", "howl-session-server --terminals 0 -- /usr/bin/bash", "howl-session-server -- /usr/bin/bash", "howl-session-server --config server.lua -- /usr/bin/bash" },
 };
 
 /// Runs the standalone foreground server with the same config and child argv.
@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !u8 {
     var out_buf: [4096]u8 = undefined;
     const file = std.Io.File.stdout();
     var out = file.writer(init.io, &out_buf);
-    const input: []const []const u8 = if (n == 0) &.{"--help"} else tokens[0..n];
+    const input = tokens[0..n];
     switch (G.parse(&root, input, &scratch, limits)) {
         .help => |scope| try G.writeHelp(scope, &out.interface, try cli.fileStyle(file, init.io, init.environ_map)),
         .version => try out.interface.print("{s} {s}\n", .{ root.name, build_options.version }),
@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (call.option("config")) |value| value.text else null,
             if (call.option("name")) |value| value.text else null,
             if (call.option("label")) |value| value.text else "",
-            if (call.option("terminals")) |value| value.unsigned else 1,
+            if (call.option("terminals")) |value| value.unsigned else if (call.forwarded.len == 0) 0 else 1,
             call.forwarded,
             &out.interface,
         ) catch |err| {
@@ -53,7 +53,9 @@ pub fn main(init: std.process.Init) !u8 {
             var stderr = std.Io.File.stderr().writer(init.io, &buf);
             const message = switch (err) {
                 error.ExactEndpointSelectionRequired => "choose at most one of --name or --config",
-                error.InvalidTerminalCount => "--terminals must be between 1 and 16",
+                error.InvalidTerminalCount => "--terminals must be between 0 and 16",
+                error.EmptyRequiresLocal => "empty startup requires the default local management socket",
+                error.LabelRequiresTerminal => "--label requires a bootstrap terminal",
                 error.InvalidCaption => "label must be printable UTF-8 up to 96 bytes",
                 error.InvalidSessionName => "use a 1–32 character local name (letters, digits, hyphens or underscores)",
                 error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
@@ -67,7 +69,7 @@ pub fn main(init: std.process.Init) !u8 {
             try stderr.interface.print("howl-session-server: {s}\n", .{message});
             try stderr.interface.flush();
             return switch (err) {
-                error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath, error.InvalidSessionName, error.ExactEndpointSelectionRequired, error.InvalidCaption, error.InvalidTerminalCount => 2,
+                error.AbsoluteProgramRequired, error.EmptyRequiresLocal, error.LabelRequiresTerminal, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath, error.InvalidSessionName, error.ExactEndpointSelectionRequired, error.InvalidCaption, error.InvalidTerminalCount => 2,
                 else => 1,
             };
         },
@@ -94,8 +96,10 @@ test {
 
 /// Runs the selected listener and returns the last retired child's status.
 fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, caption: []const u8, count: u64, argv: []const []const u8, out: *std.Io.Writer) !u8 {
-    if (count == 0 or count > Protocol.Inventory.max_terminals) return error.InvalidTerminalCount;
-    if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
+    if (count > Protocol.Inventory.max_terminals) return error.InvalidTerminalCount;
+    if (argv.len != 0 and !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
+    if (count == 0 and (name != null or config_path != null)) return error.EmptyRequiresLocal;
+    if (count == 0 and caption.len != 0) return error.LabelRequiresTerminal;
     if (config_path != null and name != null) return error.ExactEndpointSelectionRequired;
     const label = try Protocol.Inventory.Caption.parse(caption);
     const session_name = try Socket.SessionName.parse(name orelse "default");
@@ -116,8 +120,8 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ca
     var shutdown = try Shutdown.open();
     defer shutdown.deinit();
     var server = try Server.ownListener(init.gpa, listener, session_name, .{
-        .executable = argv[0],
-        .arguments = argv[1..],
+        .executable = if (argv.len == 0) "/bin/sh" else argv[0],
+        .arguments = if (argv.len == 0) &.{"-i"} else argv[1..],
         .environment = init.minimal.environ,
         .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
         .rows = 24,

@@ -219,6 +219,7 @@ hellos: [hello_capacity]?Hello = @splat(null),
 last_attachment: u64 = 0,
 last_exit: Terminal.ChildExit = .{ .code = 0 },
 named_management: bool = false,
+keep_listening_empty: bool = false,
 
 fn initTest(allocator: std.mem.Allocator, address: Socket.Endpoint, options: Terminal.StartOptions) !Server {
     var listener = try openListener(address);
@@ -231,23 +232,31 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
     return Socket.Listener.open(address, hello_capacity);
 }
 
-/// On success, owns the listener and the bootstrap session's terminals.
+/// Owns the listener, optionally bootstrapping one session and its terminals.
 /// Borrows the startup argv and environment for the server lifetime.
 pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Protocol.Inventory.Caption, count: usize) !Server {
-    if (count == 0 or count > max_terminals_per_session) return error.InvalidTerminalCount;
+    if (count > max_terminals_per_session) return error.InvalidTerminalCount;
     var sessions: Sessions = .{};
     errdefer sessions.deinit(allocator);
-    try sessions.create(allocator, session_name);
-    for (0..count) |index| {
-        const entry = try sessions.startTerminal(allocator, session_name, options);
-        if (index == 0) entry.label = label;
+    if (count != 0) {
+        try sessions.create(allocator, session_name);
+        for (0..count) |index| {
+            const entry = try sessions.startTerminal(allocator, session_name, options);
+            if (index == 0) entry.label = label;
+        }
     }
-    const entries = sessions.items.items[0].terminals.items;
     var wake = try Terminal.ChildWake.open();
     errdefer wake.deinit();
     // A child may already have exited before the signal mask was installed.
-    for (entries) |entry| try entry.terminal.observeChildExit();
-    return .{ .allocator = allocator, .sessions = sessions, .wake = wake, .listener = listener, .startup = options };
+    for (sessions.items.items) |session| for (session.terminals.items) |entry| try entry.terminal.observeChildExit();
+    return .{
+        .allocator = allocator,
+        .sessions = sessions,
+        .wake = wake,
+        .listener = listener,
+        .startup = options,
+        .keep_listening_empty = count == 0,
+    };
 }
 
 /// Releases pending sockets, the listener, and the owned terminals.
@@ -318,7 +327,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
             retired.deinit(self.allocator);
         } else session_index += 1;
     }
-    const finishing = self.sessions.items.items.len == 0;
+    const finishing = !self.keep_listening_empty and self.sessions.items.items.len == 0;
     if (finishing) fds[2] = disabled;
     var replies_pending = false;
     for (&self.hellos, hello_fds) |*slot, *observed| {

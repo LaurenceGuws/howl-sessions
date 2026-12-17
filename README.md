@@ -46,16 +46,28 @@ The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 The host exposes help, version, grammar discovery and shell completion.
 Start the local server on its default private Unix socket:
 
-    zig-out/bin/howl-session-server -- /usr/bin/bash
+    zig-out/bin/howl-session-server
 
-Pass **--config server.lua** only when selecting a different bind endpoint.
+It prints the endpoint and waits with no sessions or children. In another shell:
 
-The command prints its actual endpoint and starts one terminal by default.
-Use `--terminals 2` before `--` to start two independent PTYs with the same
-command (up to 16). The foreground server exits with the last retired
-child's status after draining its output. SIGINT/SIGTERM close the listener and release all children. The command-line
-client performs one operation at a time, without changing your local TTY
-or using the alternate screen:
+    howl-session session new work
+    howl-session session terminal new work
+    howl-session show -s work -t 1
+
+On-demand terminals use `/bin/sh -i` by default. Start with
+`howl-session-server --terminals 0 -- /usr/bin/bash` to choose a different
+command without creating a bootstrap terminal. An empty-start server keeps
+listening even when all sessions are removed; use `howl-session stop` to end it.
+
+Supplying `-- /absolute/program` without a terminal count explicitly boots
+one terminal in `default`. Use `--terminals 2` before `--` for two PTYs with
+the same command (up to 16). Bootstrap mode exits with the last retired
+child's status once there are no sessions. SIGINT/SIGTERM release all
+children in either mode. An alternate listener selected with
+`--config server.lua` or `--name NAME` still requires bootstrap mode.
+
+The command-line client performs one operation at a time, without changing
+your local TTY or using the alternate screen:
 
     howl-session show -s default -t 1
     howl-session send -s default -t 1 --input "$input_bytes"
@@ -176,7 +188,7 @@ caption. Two sessions can each own terminal 1. Selection never falls back to
 another session or a different terminal. A rename preserves the session's
 terminal IDs; deleting and recreating a session starts a fresh ID namespace.
 
-The foreground entrypoint bootstraps one session with one or more terminals.
+The foreground entrypoint can start empty or explicitly bootstrap one session.
 When a child exits, its terminal is removed after output and any final
 watch view drain. The remaining tabs compact without changing IDs and can
 be driven or watched independently. Session management does not require new Lua keys.
@@ -200,7 +212,7 @@ to create an empty session, `session rename NAME NEW_NAME` to change its
 lookup name without affecting attachments, and `session rm NAME` to remove
 an empty session. A nonempty session is refused. A session created explicitly
 can remain empty; the bootstrap session still retires on its last terminal.
-The server exits when it has no sessions left.
+In bootstrap mode the server exits when it has no sessions left; in empty-start mode it stays available.
 
 Within a session:
 

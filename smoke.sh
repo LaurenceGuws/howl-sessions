@@ -304,3 +304,46 @@ expect_view DRAG_RELEASE_ORDER_VERIFIED -s default -t 1 >/dev/null
 wait "$alpha"
 alpha=
 echo 'real PTY verified right click and Ctrl-drag cancellation: left up before Ctrl up'
+
+
+# Bare startup opens only the management socket. It stays resident even
+# after every explicit session has been removed.
+timeout -k 3 20 "$server" >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+[[ -z $("$cli" ls) && -z $("$cli" session ls) ]]
+[[ $("$cli" session new work) == work ]]
+[[ -z $("$cli" session terminal ls work) ]]
+[[ $("$cli" session terminal new work) == 1 ]]
+"$cli" send -s work -t 1 --input $'printf "EMPTY_SERVER_CANARY:%s\\n" "$0"\n' >/dev/null
+expect_view 'EMPTY_SERVER_CANARY:/bin/sh' -s work -t 1 >/dev/null
+"$cli" send -s work -t 1 --input $'exit 9\n' >/dev/null
+for ((attempt=0;attempt<120;attempt++)); do
+    output=$("$cli" session terminal ls work)
+    [[ -z $output ]] && break
+    sleep .025
+done
+[[ -z $output && $("$cli" session rm work) == work && -z $("$cli" session ls) ]]
+[[ -S $socket ]]
+[[ $("$cli" session new work) == work && $("$cli" session terminal new work) == 1 ]]
+"$cli" stop >/dev/null
+wait "$alpha"
+alpha=
+[[ ! -e $socket ]]
+
+status=0
+output=$("$server" --name beta 2>&1) || status=$?
+[[ $status == 2 && $output == *"empty startup requires the default local management socket"* ]]
+status=0
+output=$("$server" --label Bootstrap 2>&1) || status=$?
+[[ $status == 2 && $output == *"--label requires a bootstrap terminal"* ]]
+timeout -k 3 15 "$server" --terminals 0 -- /usr/bin/bash --noprofile --norc -c "$program" _ configured >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+[[ -z $("$cli" session ls) ]]
+[[ $("$cli" session new work) == work && $("$cli" session terminal new work) == 1 ]]
+expect_view 'configured pid=' -s work -t 1 >/dev/null
+"$cli" stop >/dev/null
+wait "$alpha"
+alpha=
+echo 'empty startup: no bootstrap, first shell on demand, server survives an empty inventory'

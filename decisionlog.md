@@ -352,3 +352,16 @@ for drag reports. Cancellation releases the button at the last admitted
 position before unwinding the keyboard. Receipts distinguish cleanup writes
 from ordinary steps. A release that can no longer be represented is unknown,
 not silently reported as delivered.
+
+## Let the default server start without a bootstrap session
+
+A bare server binds the same local management socket but owns no session or
+PTY until the caller creates them. It remains available when inventory is
+empty. Its default on-demand command is `/bin/sh -i`; a zero terminal count
+can set a different command without launching it. Explicit bootstrap mode
+retains its existing child status and lifetime. Named and configured
+listeners still bootstrap because the CLI's session management addresses
+the default socket.
+
+The staged input pipeline was also dogfooded with Neovim: a 12-cell divider
+drag moved measured split widths from 40/39 to 52/27.
