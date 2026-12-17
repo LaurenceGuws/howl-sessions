@@ -34,6 +34,7 @@ const host_commands = [_]G.Command{ .{
     .help_standalone = true,
     .delimiter = .forbidden,
     .options = &(server_options ++ [_]cli.Option{
+        .{ .name = "terminal", .kind = .text, .value_name = "ID", .description = "Select a terminal by its numeric ID from ls" },
         .{ .name = "input", .kind = .text, .value_syntax = .literal, .description = "Queue one literal input chunk; no newline is added" },
         .{ .name = "resize", .kind = .text, .value_name = "ROWSxCOLS", .description = "Resize the current terminal (rows first)" },
         .{ .name = "watch", .description = "Stay attached for read-only updates" },
@@ -41,7 +42,7 @@ const host_commands = [_]G.Command{ .{
     }),
     .relations = attach_relations,
     .arguments = &.{server_argument},
-    .examples = &.{ "howl-session attach --drive", "howl-session attach office" },
+    .examples = &.{ "howl-session attach --drive", "howl-session attach office --terminal 1" },
 }, .{
     .name = "ls",
     .description = "List sessions and terminal captions on the selected server",
@@ -123,6 +124,8 @@ pub fn main(init: std.process.Init) !u8 {
                             error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
                             error.SocketPeerNotOwner => "the socket peer is not running as this account",
                             error.AttachTimedOut => "server did not complete the attach handshake in time",
+                            error.InvalidTerminalId => "--terminal requires a nonzero decimal ID from ls",
+                            error.TerminalMissing => "terminal ID not found on the selected server; run ls again",
                             error.InvalidInputSize => "input must be 1 through 4096 bytes",
                             error.ControlOutcomeUnknown => "control acknowledgment missing; verify state before retrying",
                             error.TerminalBusy => "terminal busy; no change accepted",
@@ -134,7 +137,7 @@ pub fn main(init: std.process.Init) !u8 {
                         };
                         try reportError(init, @tagName(call.action), message);
                         return switch (err) {
-                            error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
+                            error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
                             else => 1,
                         };
                     };
@@ -192,7 +195,14 @@ fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) 
     const server = if (call.argument(0)) |value| value.text else null;
     const config = if (call.option("config")) |value| value.text else null;
     const ssh_config = if (call.option("ssh-config")) |value| value.text else null;
-    return Attach.attach(init, try Config.select(init, server, config), ssh_config, mode, out);
+    const terminal: ?u64 = if (call.option("terminal")) |value| blk: {
+        if (value.text.len == 0) return error.InvalidTerminalId;
+        for (value.text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidTerminalId;
+        const id = std.fmt.parseUnsigned(u64, value.text, 10) catch return error.InvalidTerminalId;
+        if (id == 0) return error.InvalidTerminalId;
+        break :blk id;
+    } else null;
+    return Attach.attach(init, try Config.select(init, server, config), ssh_config, mode, terminal, out);
 }
 
 fn stopSession(init: std.process.Init, name: ?[]const u8, out: *std.Io.Writer) !void {

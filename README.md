@@ -163,13 +163,20 @@ keeps terminal order, so tab positions can compact after a removal without
 changing any surviving ID. Disconnect releases an attachment, not the
 terminal.
 
+Use the numeric ID in the first column of `ls`, not the tab number or
+caption: `howl-session attach --terminal 1` or
+`howl-session attach office --terminal 1 --drive`. The same selector works
+with one-shot input or resize and with watch. A missing ID fails without
+attaching or submitting input. IDs are scoped to the selected server run;
+run `ls` again after switching servers or restarting one.
+
 The foreground entrypoint currently bootstraps **one session with one
-terminal** and keeps the existing wire path attached to that terminal.
+terminal**. Omitting `--terminal` selects that terminal.
 With --name work that means the work session with one terminal (ID 1).
 A configured listener bootstraps the default session. The named-socket CLI
 below is still the development
-entrypoint. Inventory can report the hierarchy, but multi-terminal service
-and selecting a terminal over the wire are later steps. This does not add new client config keys.
+entrypoint. Inventory can report the hierarchy, but running more than one
+terminal on a single server is a later step. No new Lua keys are required.
 
 ## Local lifecycle and inventory
 

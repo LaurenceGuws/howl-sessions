@@ -26,12 +26,12 @@ pub const Snapshot = struct {
 pub const Action = union(enum) { observe, input: []const u8, resize: Protocol.Size };
 
 /// Attaches on a borrowed connected descriptor. The transport owner closes it.
-pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, action: Action, deadline: Socket.Deadline) !Snapshot {
+pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, terminal: ?u64, action: Action, deadline: Socket.Deadline) !Snapshot {
     if (action == .input and (action.input.len == 0 or action.input.len > Protocol.max_input_bytes))
         return error.InvalidInputSize;
-    try writeAll(fd, deadline, &Protocol.attach);
+    try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .once, .terminal = terminal }).encode());
     var bytes: Protocol.HeaderBytes = undefined;
-    try readAll(fd, deadline, &bytes);
+    try readInitialHeader(fd, deadline, &bytes);
     const snapshot = try readSnapshot(allocator, fd, deadline, &bytes);
     errdefer snapshot.deinit(allocator);
     switch (action) {
@@ -51,8 +51,8 @@ pub const Watch = struct {
     pending: bool = false,
 
     /// Starts read-only watch mode on a borrowed connected descriptor.
-    pub fn open(fd: linux.fd_t, deadline: Socket.Deadline) !Watch {
-        try writeAll(fd, deadline, &Protocol.watch);
+    pub fn open(fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !Watch {
+        try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .watch, .terminal = terminal }).encode());
         return .{ .fd = fd, .first_deadline = deadline };
     }
 
@@ -62,7 +62,7 @@ pub const Watch = struct {
         const first = self.attachment == null;
         var bytes: Protocol.HeaderBytes = undefined;
         const deadline = if (first) initial: {
-            try readAll(self.fd, self.first_deadline, &bytes);
+            try readInitialHeader(self.fd, self.first_deadline, &bytes);
             break :initial self.first_deadline;
         } else next_frame: {
             while (true) {
@@ -103,8 +103,8 @@ pub const Watch = struct {
 };
 
 /// Starts duplex mode on a borrowed connected descriptor.
-pub fn startDrive(fd: linux.fd_t, deadline: Socket.Deadline) !void {
-    try writeAll(fd, deadline, &Protocol.drive);
+pub fn startDrive(fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !void {
+    try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .drive, .terminal = terminal }).encode());
 }
 
 /// Opens a direct endpoint. The caller owns the resulting descriptor.
@@ -185,6 +185,12 @@ fn writeAll(fd: linux.fd_t, deadline: Socket.Deadline, bytes: []const u8) !void 
             else => return error.SendFailed,
         }
     }
+}
+
+fn readInitialHeader(fd: linux.fd_t, deadline: Socket.Deadline, bytes: *Protocol.HeaderBytes) !void {
+    try readAll(fd, deadline, bytes[0..4]);
+    if (std.mem.eql(u8, bytes[0..4], &Protocol.terminal_missing)) return error.TerminalMissing;
+    try readAll(fd, deadline, bytes[4..]);
 }
 
 fn readAll(fd: linux.fd_t, deadline: Socket.Deadline, output: []u8) !void {

@@ -35,8 +35,8 @@ output_sent: usize = 0,
 drain_until: ?Socket.Deadline = null,
 
 /// Runs the client without changing local tty modes or inherited file flags.
-pub fn run(init: std.process.Init, fd: linux.fd_t, deadline: Socket.Deadline) !void {
-    try Client.startDrive(fd, deadline);
+pub fn run(init: std.process.Init, fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !void {
+    try Client.startDrive(fd, terminal, deadline);
     const stdout = std.Io.File.stdout();
     const kind = (try stdout.stat(init.io)).kind;
     // Reopen pipes and terminals as a separate open file description so
@@ -146,6 +146,7 @@ fn readSocket(self: *Drive) !void {
     if (self.received != target.len) return;
     switch (self.receive) {
         .tag => {
+            if (self.attachment == null and std.mem.eql(u8, target, &Protocol.terminal_missing)) return error.TerminalMissing;
             self.receive = if (std.mem.eql(u8, target, &Protocol.snapshot_tag))
                 .snapshot_header
             else if (std.mem.eql(u8, target, &Protocol.result_tag) and self.input_until != null)

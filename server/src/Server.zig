@@ -12,7 +12,7 @@ const hello_capacity = 4;
 const Hello = struct {
     fd: linux.fd_t,
     deadline: Socket.Deadline,
-    bytes: [Protocol.attach.len]u8 = undefined,
+    bytes: Protocol.Attach.Bytes = undefined,
     received: usize = 0,
     reply: ?[]u8 = null,
 };
@@ -343,7 +343,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     }
     if (ready & linux.POLL.IN == 0) return false;
 
-    const suffix = hello.bytes[hello.received..];
+    const end: usize = if (hello.received < 4) 4 else hello.bytes.len;
+    const suffix = hello.bytes[hello.received..end];
     const count = linux.recvfrom(hello.fd, suffix.ptr, suffix.len, 0, null, null);
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return false,
@@ -357,19 +358,19 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         },
     }
     hello.received += count;
-    const prefix = hello.bytes[0..hello.received];
-    const attach = std.mem.startsWith(u8, &Protocol.attach, prefix);
-    const watch = std.mem.startsWith(u8, &Protocol.watch, prefix);
-    const drive = std.mem.startsWith(u8, &Protocol.drive, prefix);
+    const prefix = hello.bytes[0..@min(hello.received, 4)];
+    const kind: ?Protocol.Attach.Kind = for ([_]Protocol.Attach.Kind{ .once, .watch, .drive }) |candidate| {
+        if (std.mem.startsWith(u8, &Protocol.Attach.tag(candidate), prefix)) break candidate;
+    } else null;
     const inventory = std.mem.startsWith(u8, &Protocol.Inventory.request, prefix);
     const manage = self.named_management and self.listener.endpoint == .unix;
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
-    if (!attach and !watch and !drive and !status and !stop and !inventory) {
+    if (kind == null and !status and !stop and !inventory) {
         self.closeHello(slot);
         return false;
     }
-    if (hello.received != hello.bytes.len) return false;
+    if (hello.received < 4) return false;
 
     if (inventory) {
         hello.reply = self.sessions.inventoryFrame(self.allocator) catch {
@@ -386,6 +387,21 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         self.closeHello(slot);
         return stop and written == Protocol.manage_ack.len;
     }
+    if (hello.received != hello.bytes.len) return false;
+    const request = Protocol.Attach.decode(kind.?, &hello.bytes);
+    if (request.terminal) |id| {
+        // The reactor still serves only the bootstrap terminal. Never use its
+        // default slot as a fallback for an explicit ID.
+        const session = &self.sessions.items.items[0];
+        if (session.find(@fromBackingInt(id)) != self.terminal) {
+            hello.reply = self.allocator.dupe(u8, &Protocol.terminal_missing) catch {
+                self.closeHello(slot);
+                return false;
+            };
+            hello.received = 0;
+            return false;
+        }
+    }
     if (self.peer != null) {
         self.closeHello(slot);
         return false;
@@ -395,7 +411,7 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         return false;
     };
     std.debug.assert(self.peer == null);
-    self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = watch or drive, .drive = drive };
+    self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = request.kind != .once, .drive = request.kind == .drive };
     self.last_attachment = attachment;
     slot.* = null; // The active peer now owns this descriptor.
     for (&self.hellos) |*other| {
@@ -788,7 +804,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         const invalid = try Socket.connect(loop.listener.endpoint);
         defer Socket.close(invalid);
         try stepTest(&loop);
-        try sendTest(invalid, &.{ 'H', 'S', 7, 1 });
+        try sendTest(invalid, &.{ 'H', 'S', 6, 1 });
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
     }
@@ -796,11 +812,17 @@ test "loopback reconnect observes the same child after canonical progress while 
         const first = try Socket.connect(loop.listener.endpoint);
         defer Socket.close(first);
         try stepTest(&loop);
-        try sendTest(first, Protocol.attach[0..2]);
+        const request = (Protocol.Attach{ .kind = .once, .terminal = 1 }).encode();
+        try sendTest(first, request[0..2]);
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
         try std.testing.expectEqual(@as(usize, 2), loop.hellos[0].?.received);
-        try sendTest(first, Protocol.attach[2..]);
+        try sendTest(first, request[2..8]);
+        try stepTest(&loop);
+        try stepTest(&loop);
+        try std.testing.expect(loop.peer == null);
+        try std.testing.expectEqual(@as(usize, 8), loop.hellos[0].?.received);
+        try sendTest(first, request[8..]);
         const snap = try receiveSnapshot(&loop, first);
         const incomplete = (Protocol.Request{ .kind = .input, .attachment = snap.attachment, .length = 6 }).encode();
         try sendTest(first, &incomplete);
@@ -834,7 +856,7 @@ test "loopback reconnect observes the same child after canonical progress while 
     const second = try Socket.connect(loop.listener.endpoint);
     defer Socket.close(second);
     try stepTest(&loop);
-    try sendTest(second, &Protocol.attach);
+    try sendTest(second, &(Protocol.Attach{ .kind = .once }).encode());
     const after = try receiveSnapshot(&loop, second);
     try std.testing.expect(std.mem.startsWith(u8, &after.row, "after:"));
     try std.testing.expectEqual(pid, try parsePid(after.row[6..]));
@@ -894,11 +916,12 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, Protocol.watch[0..2]);
+    const request = (Protocol.Attach{ .kind = .watch }).encode();
+    try sendTest(watcher, request[0..2]);
     try stepTest(&server);
     try std.testing.expectEqual(@as(usize, 2), server.hellos[0].?.received);
     try std.testing.expect(server.peer == null);
-    try sendTest(watcher, Protocol.watch[2..]);
+    try sendTest(watcher, request[2..]);
     const first = try receiveWatchHeader(&server, watcher);
     try std.testing.expectEqual(@as(u64, 1), first.attachment);
 
@@ -909,7 +932,8 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const contender = try Socket.connect(server.listener.endpoint);
     defer Socket.close(contender);
     try stepTest(&server);
-    try sendTest(contender, &Protocol.attach);
+    try sendTest(contender, &(Protocol.Attach{ .kind = .once }).encode());
+    try stepTest(&server);
     try stepTest(&server);
     try expectClosedTest(contender);
     try std.testing.expectEqual(first.attachment, server.peer.?.attachment);
@@ -953,7 +977,7 @@ fn exerciseWatch(drive: bool) !void {
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, if (drive) &Protocol.drive else &Protocol.watch);
+    try sendTest(watcher, &(Protocol.Attach{ .kind = if (drive) .drive else .watch, .terminal = 1 }).encode());
     const first = try receiveWatchHeader(&server, watcher);
 
     if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");

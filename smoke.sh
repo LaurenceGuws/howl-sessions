@@ -44,7 +44,7 @@ read -r -t 5 listening endpoint <&"${fixture[0]}"
 [[ $(stat -c '%a:%u' "$socket") == "600:$UID" ]]
 printf 'return {servers={office="unix://%s"}}\n' "$socket" > "$client_config"
 [[ $("$cli" ls office --config "$client_config") == $'default\n  1\tterm1' ]]
-output=$(timeout 5 "$cli" attach office --input $'done\n')
+output=$(timeout 5 "$cli" attach office --terminal 1 --input $'done\n')
 [[ $output == *"input queued"* ]]
 status=0
 wait "$pid" || status=$?
@@ -63,7 +63,7 @@ port="${endpoint##*:}"
 
 # The TCP development endpoint must not accept the named Unix stop hello.
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
-printf 'HS\x06\x0a' >&"$dev_fd"
+printf 'HS\x07\x0a' >&"$dev_fd"
 if IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd"; then
     echo 'TCP unexpectedly acknowledged local stop' >&2
     exit 1
@@ -123,12 +123,34 @@ output=$("$server" --name ../escape -- /path/that/must/not/start 2>&1) || status
 
 mkfifo -- "$fixture_dir/input"
 exec {drive_input}<>"$fixture_dir/input"
-"$cli" attach --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach --terminal 1 --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ ready'
 alpha_identity=$(grep -Eo 'alpha pid=[0-9]+' "$fixture_dir/drive.log" | head -1)
 printf '%s\n' first >&"$drive_input"
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
+# A missing ID must refuse before either binding or forwarding input, even
+# while the default terminal is being driven.
+for mode in once watch drive resize; do
+    case "$mode" in
+        once) args=(--input $'must-not-land\n');;
+        watch) args=(--watch);;
+        drive) args=(--drive);;
+        resize) args=(--resize 30x100);;
+    esac
+    status=0
+    output=$(timeout 5 "$cli" attach --terminal 2 "${args[@]}" </dev/null 2>&1) || status=$?
+    [[ $status == 1 && $output == *"terminal ID not found"* && $output != *"attachment "* ]]
+done
+for invalid in 0 term1 1_0 18446744073709551616; do
+    status=0
+    output=$("$cli" attach --terminal "$invalid" 2>&1) || status=$?
+    [[ $status == 2 && $output == *"nonzero decimal ID"* ]]
+done
+printf '%s\n' still-driving >&"$drive_input"
+wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=still-driving'
+if grep -q 'must-not-land' "$fixture_dir/drive.log"; then exit 1; fi
+
 [[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
 # Inventory uses a separate connection while drive owns the terminal.
 [[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
@@ -154,12 +176,12 @@ status=0
 wait "$driver" || status=$?
 driver=
 [[ $status == 143 ]]
-output=$(timeout 5 "$cli" attach)
-[[ $output == *"$alpha_identity value=first"* && $output != *"beta pid="* ]]
+output=$(timeout 5 "$cli" attach --terminal 1)
+[[ $output == *"$alpha_identity value=still-driving"* && $output != *"beta pid="* ]]
 
-"$cli" attach --watch >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach --terminal 1 --watch >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
-wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
+wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=still-driving'
 [[ $("$cli" stop) == 'local server: stop accepted' ]]
 wait "$alpha"
 alpha=

@@ -10,7 +10,7 @@ const Socket = Client.Socket;
 pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory };
 
 /// Connects once and owns the transport until the chosen attach mode returns.
-pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, out: *std.Io.Writer) !void {
+pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, terminal: ?u64, out: *std.Io.Writer) !void {
     if (mode == .once and mode.once == .input and
         (mode.once.input.len == 0 or mode.once.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
     switch (address) {
@@ -19,7 +19,7 @@ pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]co
             const deadline = try Socket.Deadline.start(3000);
             const fd = try Client.connect(endpoint, deadline);
             defer Socket.close(fd);
-            return run(init, fd, deadline, mode, out);
+            return run(init, fd, deadline, mode, terminal, out);
         },
         .remote => |remote| {
             var draft: Hopward.route_config.Draft = .{};
@@ -44,18 +44,18 @@ pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]co
             const deadline = try Socket.Deadline.start(3000);
             var connection = try Hopward.Connection.open(init.io, &plan, "server", ssh_config);
             defer connection.close(init.io);
-            return run(init, connection.descriptor(), deadline, mode, out);
+            return run(init, connection.descriptor(), deadline, mode, terminal, out);
         },
     }
 }
 
-fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline, mode: Mode, out: *std.Io.Writer) !void {
+fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline, mode: Mode, terminal: ?u64, out: *std.Io.Writer) !void {
     const allocator = init.gpa;
     switch (mode) {
-        .drive => return Drive.run(init, fd, deadline),
+        .drive => return Drive.run(init, fd, terminal, deadline),
         .inventory => return Client.writeInventory(allocator, fd, deadline, out),
         .watch => {
-            var stream = try Client.Watch.open(fd, deadline);
+            var stream = try Client.Watch.open(fd, terminal, deadline);
             while (try stream.next(allocator)) |snapshot| {
                 defer snapshot.deinit(allocator);
                 try writeSnapshot(snapshot, out);
@@ -64,7 +64,7 @@ fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline,
             }
         },
         .once => |action| {
-            const snapshot = try Client.attach(allocator, fd, action, deadline);
+            const snapshot = try Client.attach(allocator, fd, terminal, action, deadline);
             defer snapshot.deinit(allocator);
             try writeSnapshot(snapshot, out);
             switch (action) {

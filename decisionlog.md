@@ -251,3 +251,12 @@ names or control targets. The previous mandatory terminal name is retired.
 When inventory is exposed, a shared optional caption override belongs to
 the server; the program title remains owned by VT. No caption or inventory
 protocol is introduced with this identity change.
+
+## Select attachments by server-issued terminal ID
+
+Inventory and attachment use the same endpoint selection. Wire version seven
+adds an eight-byte terminal selector to each attachment hello; zero keeps the
+default behavior. A missing explicit ID has its own refusal and never falls
+back to the bootstrap terminal, even when a controller is already attached.
+IDs still belong to a single server run, not a tab position or a restart-stable
+handle. This change does not add another PTY to the foreground reactor.

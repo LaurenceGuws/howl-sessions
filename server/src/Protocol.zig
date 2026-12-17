@@ -1,22 +1,50 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-/// Version six also admits a duplex input attachment.
-pub const attach = [4]u8{ 'H', 'S', 6, 1 };
+const version: u8 = 7;
+
+/// The first four bytes choose the operation; zero selects the default terminal.
+pub const Attach = struct {
+    /// Four-byte operation tag followed by the big-endian terminal ID.
+    pub const Bytes = [12]u8;
+    /// Attachment modes with stable message discriminants.
+    pub const Kind = enum(u8) { once = 1, watch = 6, drive = 8 };
+
+    kind: Kind,
+    terminal: ?u64 = null,
+
+    /// Encodes a complete attachment request.
+    pub fn encode(self: Attach) Bytes {
+        var bytes: Bytes = undefined;
+        bytes[0..4].* = tag(self.kind);
+        std.mem.writeInt(u64, bytes[4..12], self.terminal orelse 0, .big);
+        return bytes;
+    }
+
+    /// Returns the fixed tag for incremental frame admission.
+    pub fn tag(kind: Kind) [4]u8 {
+        return .{ 'H', 'S', version, @backingInt(kind) };
+    }
+
+    /// Reads a terminal selector after the caller has validated the tag.
+    pub fn decode(kind: Kind, bytes: *const Bytes) Attach {
+        const id = std.mem.readInt(u64, bytes[4..12], .big);
+        return .{ .kind = kind, .terminal = if (id == 0) null else id };
+    }
+};
+
+/// A valid request that did not select a terminal; no attachment was issued.
+pub const terminal_missing = [4]u8{ 'H', 'S', version, 14 };
 /// Identifies a snapshot on an attachment.
-pub const snapshot_tag = [4]u8{ 'H', 'S', 6, 2 };
-/// Requests a change-driven stream rather than a one-shot attach.
-pub const watch = [4]u8{ 'H', 'S', 6, 6 };
-/// Requests watch credit and a separate input-admission lane on one socket.
-pub const drive = [4]u8{ 'H', 'S', 6, 8 };
+pub const snapshot_tag = [4]u8{ 'H', 'S', version, 2 };
 /// Local named-session management uses a separate hello, not an attachment.
-pub const manage_status = [4]u8{ 'H', 'S', 6, 9 };
+pub const manage_status = [4]u8{ 'H', 'S', version, 9 };
 /// Stops only the named server on the authenticated Unix connection.
-pub const manage_stop = [4]u8{ 'H', 'S', 6, 10 };
+pub const manage_stop = [4]u8{ 'H', 'S', version, 10 };
 /// One receipt; for stop it means the request was accepted.
-pub const manage_ack = [4]u8{ 'H', 'S', 6, 11 };
+pub const manage_ack = [4]u8{ 'H', 'S', version, 11 };
 /// Tags used to choose the next bounded message length on a drive socket.
-pub const seen_tag = [4]u8{ 'H', 'S', 6, 7 };
+pub const seen_tag = [4]u8{ 'H', 'S', version, 7 };
 /// One receipt identifying the exact attachment and displayed revision.
 pub const SeenBytes = [20]u8;
 
@@ -61,10 +89,10 @@ pub const HeaderBytes = [33]u8;
 /// Bound for one raw terminal input submission.
 pub const max_input_bytes = 4096;
 /// Identifies an input request on an attachment.
-pub const input_tag = [4]u8{ 'H', 'S', 6, 3 };
-const resize_tag = [4]u8{ 'H', 'S', 6, 5 };
+pub const input_tag = [4]u8{ 'H', 'S', version, 3 };
+const resize_tag = [4]u8{ 'H', 'S', version, 5 };
 /// Identifies a control receipt on an attachment.
-pub const result_tag = [4]u8{ 'H', 'S', 6, 4 };
+pub const result_tag = [4]u8{ 'H', 'S', version, 4 };
 /// Control header: tag, attachment ID, payload length.
 pub const RequestBytes = [14]u8;
 /// Input result: tag, attachment ID, outcome code.
@@ -329,8 +357,8 @@ pub fn writeRows(header: Header, body: []const u8, out: *std.Io.Writer) !void {
 /// Bounded one-shot server inventory, separate from terminal attachments.
 pub const Inventory = struct {
     /// One-shot inventory request tag.
-    pub const request = [4]u8{ 'H', 'S', 6, 12 };
-    const reply = [4]u8{ 'H', 'S', 6, 13 };
+    pub const request = [4]u8{ 'H', 'S', version, 12 };
+    const reply = [4]u8{ 'H', 'S', version, 13 };
     /// Reply tag and big-endian payload length.
     pub const ReplyHeader = [8]u8;
     /// Maximum session rows inside a single server inventory.
