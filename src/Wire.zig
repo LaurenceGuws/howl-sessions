@@ -1,9 +1,43 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-/// Version four admits one input or resize request after attach.
-pub const attach = [4]u8{ 'H', 'S', 4, 1 };
-const snapshot_tag = [4]u8{ 'H', 'S', 4, 2 };
+/// Version five also admits a read-only watch subscription.
+pub const attach = [4]u8{ 'H', 'S', 5, 1 };
+const snapshot_tag = [4]u8{ 'H', 'S', 5, 2 };
+/// Requests a change-driven stream rather than a one-shot attach.
+pub const watch = [4]u8{ 'H', 'S', 5, 6 };
+const seen_tag = [4]u8{ 'H', 'S', 5, 7 };
+/// One receipt identifying the exact attachment and displayed revision.
+pub const SeenBytes = [20]u8;
+
+/// Releases one watch frame after the client has consumed it.
+pub const Seen = struct {
+    attachment: u64,
+    revision: u64,
+
+    /// Encodes the receipt with no native layout dependencies.
+    pub fn encode(self: Seen) SeenBytes {
+        var bytes: SeenBytes = undefined;
+        bytes[0..4].* = seen_tag;
+        std.mem.writeInt(u64, bytes[4..12], self.attachment, .big);
+        std.mem.writeInt(u64, bytes[12..20], self.revision, .big);
+        return bytes;
+    }
+
+    /// Matches the exact in-flight frame; stale or future receipts are invalid.
+    pub fn matches(self: Seen, bytes: *const SeenBytes) bool {
+        return std.mem.eql(u8, bytes, &self.encode());
+    }
+};
+
+test "watch receipts cannot acknowledge another attachment or revision" {
+    const seen: Seen = .{ .attachment = 7, .revision = 11 };
+    const bytes = seen.encode();
+    try std.testing.expect(seen.matches(&bytes));
+    try std.testing.expect(!(Seen{ .attachment = 8, .revision = 11 }).matches(&bytes));
+    try std.testing.expect(!(Seen{ .attachment = 7, .revision = 12 }).matches(&bytes));
+}
+
 /// Limits for the first full-view protocol.
 pub const max_axis = 512;
 /// Limits retained and encoded work per snapshot.
@@ -16,9 +50,9 @@ pub const HeaderBytes = [33]u8;
 
 /// Bound for one raw terminal input submission.
 pub const max_input_bytes = 4096;
-const input_tag = [4]u8{ 'H', 'S', 4, 3 };
-const resize_tag = [4]u8{ 'H', 'S', 4, 5 };
-const result_tag = [4]u8{ 'H', 'S', 4, 4 };
+const input_tag = [4]u8{ 'H', 'S', 5, 3 };
+const resize_tag = [4]u8{ 'H', 'S', 5, 5 };
+const result_tag = [4]u8{ 'H', 'S', 5, 4 };
 /// Control header: tag, attachment ID, payload length.
 pub const RequestBytes = [14]u8;
 /// Input result: tag, attachment ID, outcome code.

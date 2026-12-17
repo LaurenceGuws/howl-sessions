@@ -28,7 +28,7 @@ const root: G.Command = .{
         .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
     }, .{
         .name = "attach",
-        .description = "Read a snapshot and optionally submit input or resize",
+        .description = "Read or watch snapshots, or submit one input or resize",
         .action = .attach,
         .help_standalone = true,
         .delimiter = .forbidden,
@@ -42,8 +42,15 @@ const root: G.Command = .{
             .kind = .text,
             .value_name = "ROWSxCOLS",
             .description = "Resize the current terminal (rows first)",
+        }, .{
+            .name = "watch",
+            .description = "Stay attached for read-only updates",
         } },
-        .relations = &.{.{ .kind = .conflicts, .option = "input", .other = "resize" }},
+        .relations = &.{
+            .{ .kind = .conflicts, .option = "input", .other = "resize" },
+            .{ .kind = .conflicts, .option = "watch", .other = "input" },
+            .{ .kind = .conflicts, .option = "watch", .other = "resize" },
+        },
         .arguments = &.{
             .{ .name = "IPV4", .description = "Numeric IPv4 address" },
             .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
@@ -99,6 +106,7 @@ pub fn main(init: std.process.Init) !u8 {
                     call.argument(1).?.unsigned,
                     if (call.option("input")) |value| value.text else null,
                     if (call.option("resize")) |value| value.text else null,
+                    call.option("watch") != null,
                     writer,
                 ) catch |err| {
                     const message = switch (err) {
@@ -156,9 +164,20 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, input: ?[]const u8, resize: ?[]const u8, out: *std.Io.Writer) !void {
+fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, input: ?[]const u8, resize: ?[]const u8, watch: bool, out: *std.Io.Writer) !void {
     if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
     const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
+    if (watch) {
+        var stream = try Client.Watch.open(endpoint);
+        defer stream.deinit();
+        while (try stream.next(allocator)) |snapshot| {
+            defer snapshot.deinit(allocator);
+            try writeSnapshot(snapshot, out);
+            try out.flush();
+            try stream.acknowledge();
+        }
+        return;
+    }
     const action: Client.Action = if (resize) |size| blk: {
         const x = std.mem.indexOfScalar(u8, size, 'x') orelse return error.InvalidTerminalSize;
         const rows = std.fmt.parseUnsigned(u16, size[0..x], 10) catch return error.InvalidTerminalSize;
@@ -168,16 +187,20 @@ fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, input: ?[]c
     } else if (input) |bytes| .{ .input = bytes } else .observe;
     const snapshot = try Client.attach(allocator, endpoint, action, 3000);
     defer snapshot.deinit(allocator);
-    const header = snapshot.header;
-    try out.print("attachment {d} revision {d} size {d}x{d} cursor {d},{d} visible={}\n", .{
-        header.attachment, header.revision, header.rows, header.cols, header.cursor_row, header.cursor_col, header.cursor_visible,
-    });
-    try snapshot.write(out);
+    try writeSnapshot(snapshot, out);
     switch (action) {
         .observe => {},
         .input => try out.writeAll("input queued\n"),
         .resize => |size| try out.print("resize applied {d}x{d}\n", .{ size.rows, size.cols }),
     }
+}
+
+fn writeSnapshot(snapshot: Client.Snapshot, out: *std.Io.Writer) !void {
+    const header = snapshot.header;
+    try out.print("attachment {d} revision {d} size {d}x{d} cursor {d},{d} visible={}\n", .{
+        header.attachment, header.revision, header.rows, header.cols, header.cursor_row, header.cursor_col, header.cursor_visible,
+    });
+    try snapshot.write(out);
 }
 
 fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {

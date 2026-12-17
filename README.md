@@ -54,7 +54,7 @@ can read one development snapshot from the printed endpoint:
 
     zig-out/bin/howl-session attach 127.0.0.1 4712
 
-The versioned handshake must finish before any snapshot is sent. Version 4
+The versioned handshake must finish before any snapshot is sent. Version 5
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
@@ -74,7 +74,15 @@ view. Resize is a separate one-shot action and conflicts with input:
 
 The server bounds the new geometry before mutation, prepares the VT, updates
 the PTY, then commits the VT. An accepted receipt means both now agree. A plain
-attach never resizes the child. Continuous updates are not part of this cut.
+attach never resizes the child. For continuous read-only views use:
+
+    howl-session attach 127.0.0.1 4712 --watch
+
+The watch blocks when the VT is unchanged. It acknowledges a frame only after
+printing it, and the server sends only the latest changed view once that
+credit returns. At most one frame is in flight per watcher; a missing
+acknowledgment expires. A final changed view is drained on child exit.
+Watch cannot submit input or resize yet.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.

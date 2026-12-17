@@ -28,8 +28,94 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, act
     if (action == .input and (action.input.len == 0 or action.input.len > Wire.max_input_bytes))
         return error.InvalidInputSize;
     const deadline = try Tcp.Deadline.start(timeout_ms);
-    const fd = try Tcp.connect(endpoint);
+    const fd = try connect(endpoint, deadline);
     defer Tcp.close(fd);
+
+    try writeAll(fd, deadline, &Wire.attach);
+    var bytes: Wire.HeaderBytes = undefined;
+    try readAll(fd, deadline, &bytes);
+    const snapshot = try readSnapshot(allocator, fd, deadline, &bytes);
+    errdefer snapshot.deinit(allocator);
+    switch (action) {
+        .observe => {},
+        .input => |payload| try control(fd, deadline, snapshot.header.attachment, .input, payload),
+        .resize => |size| try control(fd, deadline, snapshot.header.attachment, .resize, &size.encode()),
+    }
+    return snapshot;
+}
+
+/// A read-only stream with at most one unacknowledged snapshot.
+pub const Watch = struct {
+    fd: linux.fd_t,
+    first_deadline: Tcp.Deadline,
+    attachment: ?u64 = null,
+    revision: u64 = 0,
+    pending: bool = false,
+
+    /// Opens the read-only watch mode. It never submits a control request.
+    pub fn open(endpoint: std.Io.net.Ip4Address) !Watch {
+        const deadline = try Tcp.Deadline.start(3000);
+        const fd = try connect(endpoint, deadline);
+        errdefer Tcp.close(fd);
+        try writeAll(fd, deadline, &Wire.watch);
+        return .{ .fd = fd, .first_deadline = deadline };
+    }
+
+    /// Closes the connection independently of the terminal.
+    pub fn deinit(self: *Watch) void {
+        Tcp.close(self.fd);
+        self.* = undefined;
+    }
+
+    /// Waits for a change without idle polling; a started frame has a deadline.
+    pub fn next(self: *Watch, allocator: std.mem.Allocator) !?Snapshot {
+        if (self.pending) return error.UnacknowledgedSnapshot;
+        const first = self.attachment == null;
+        var bytes: Wire.HeaderBytes = undefined;
+        const deadline = if (first) initial: {
+            try readAll(self.fd, self.first_deadline, &bytes);
+            break :initial self.first_deadline;
+        } else next_frame: {
+            while (true) {
+                wait(self.fd, linux.POLL.IN, null) catch |err| switch (err) {
+                    error.PeerClosed => return null,
+                    else => return err,
+                };
+                const count = linux.recvfrom(self.fd, &bytes, 1, 0, null, null);
+                switch (linux.errno(count)) {
+                    .AGAIN, .INTR => continue,
+                    .SUCCESS => if (count == 0) return null,
+                    else => return error.ReceiveFailed,
+                }
+                const frame_deadline = try Tcp.Deadline.start(3000);
+                try readAll(self.fd, frame_deadline, bytes[1..]);
+                break :next_frame frame_deadline;
+            }
+        };
+        const snapshot = try readSnapshot(allocator, self.fd, deadline, &bytes);
+        errdefer snapshot.deinit(allocator);
+        if (self.attachment) |attachment| {
+            if (snapshot.header.attachment != attachment or snapshot.header.revision <= self.revision)
+                return error.InvalidWatchSequence;
+        }
+        self.attachment = snapshot.header.attachment;
+        self.revision = snapshot.header.revision;
+        self.pending = true;
+        return snapshot;
+    }
+
+    /// Acknowledges only after the consumer has written the full snapshot.
+    pub fn acknowledge(self: *Watch) !void {
+        if (!self.pending) return error.NoPendingSnapshot;
+        const seen: Wire.Seen = .{ .attachment = self.attachment.?, .revision = self.revision };
+        try writeAll(self.fd, try Tcp.Deadline.start(3000), &seen.encode());
+        self.pending = false;
+    }
+};
+
+fn connect(endpoint: std.Io.net.Ip4Address, deadline: Tcp.Deadline) !linux.fd_t {
+    const fd = try Tcp.connect(endpoint);
+    errdefer Tcp.close(fd);
 
     try wait(fd, linux.POLL.OUT, deadline);
     var connect_error: c_int = 0;
@@ -37,19 +123,15 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, act
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&connect_error), &length)) != .SUCCESS or
         length != @sizeOf(c_int) or connect_error != 0) return error.ConnectFailed;
 
-    try writeAll(fd, deadline, &Wire.attach);
-    var bytes: Wire.HeaderBytes = undefined;
-    try readAll(fd, deadline, &bytes);
-    const header = try Wire.Header.decode(&bytes);
+    return fd;
+}
+
+fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Tcp.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {
+    const header = try Wire.Header.decode(bytes);
     const body = try allocator.alloc(u8, header.length);
     errdefer allocator.free(body);
     try readAll(fd, deadline, body);
     try Wire.validate(header, body);
-    switch (action) {
-        .observe => {},
-        .input => |payload| try control(fd, deadline, header.attachment, .input, payload),
-        .resize => |size| try control(fd, deadline, header.attachment, .resize, &size.encode()),
-    }
     return .{ .header = header, .body = body };
 }
 
@@ -100,10 +182,10 @@ fn readAll(fd: linux.fd_t, deadline: Tcp.Deadline, output: []u8) !void {
     }
 }
 
-fn wait(fd: linux.fd_t, events: i16, deadline: Tcp.Deadline) !void {
+fn wait(fd: linux.fd_t, events: i16, deadline: ?Tcp.Deadline) !void {
     var fds = [_]linux.pollfd{.{ .fd = fd, .events = events }};
     while (true) {
-        const remaining = try deadline.remaining();
+        const remaining = if (deadline) |limit| try limit.remaining() else -1;
         if (remaining == 0) return error.AttachTimedOut;
         switch (linux.errno(linux.poll(&fds, fds.len, remaining))) {
             .SUCCESS => {},
@@ -112,6 +194,7 @@ fn wait(fd: linux.fd_t, events: i16, deadline: Tcp.Deadline) !void {
         }
         const ready = fds[0].revents;
         if (ready & events != 0) return;
-        if (ready & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) return error.PeerClosed;
+        if (ready & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.PollFailed;
+        if (ready & linux.POLL.HUP != 0) return error.PeerClosed;
     }
 }

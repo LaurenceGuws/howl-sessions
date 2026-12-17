@@ -32,7 +32,7 @@ pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []co
     try out.flush();
     while (true) {
         if (terminal.output_closed) if (terminal.child_exit) |result| {
-            return switch (result) {
+            if (!server.watchPending()) return switch (result) {
                 .code => |code| code,
                 .signal => |signal| 128 +| signal,
             };
