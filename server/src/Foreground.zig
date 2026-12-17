@@ -1,9 +1,9 @@
 //! A foreground Sessions process owns exactly one child and its listener.
 const std = @import("std");
 const linux = std.os.linux;
-const Terminal = @import("session_terminal");
-const Server = @import("session_server");
-const Config = @import("session_config");
+const Terminal = @import("Terminal.zig");
+const Server = @import("Server.zig");
+const Config = @import("Config.zig");
 
 /// Runs one explicit config and argv, returning the child's shell exit status.
 pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {

@@ -3,8 +3,8 @@
 const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
-const Terminal = @import("session_terminal");
-const Config = @import("session_config");
+const Terminal = @import("Terminal.zig");
+const Config = @import("Config.zig");
 
 const Socket = @import("session_socket");
 const Wire = @import("session_wire");

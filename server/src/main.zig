@@ -1,7 +1,7 @@
 //! Standalone server CLI. Its build never imports an attachment host.
 const std = @import("std");
 const cli = @import("cli");
-const Foreground = @import("session_foreground");
+const Foreground = @import("Foreground.zig");
 const G = cli.Grammar(enum { serve });
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 const root: G.Command = .{
@@ -59,4 +59,10 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try out.interface.flush();
     return 0;
+}
+
+test {
+    std.testing.refAllDecls(@import("Terminal.zig"));
+    std.testing.refAllDecls(@import("Config.zig"));
+    std.testing.refAllDecls(@import("Server.zig"));
 }
