@@ -176,13 +176,18 @@ The foreground entrypoint bootstraps one session with one or more terminals.
 Omitting `--terminal` selects the first live terminal in session order.
 When a child exits, its terminal is removed after output and any final
 watch view drain. The remaining tabs compact without changing IDs and can
-be driven or watched independently. Multiple sessions and creating
-terminals after startup are not exposed yet. No new Lua keys are required.
+be driven or watched independently. Multiple sessions are not exposed yet.
+No new Lua keys are required.
 
 ## Local lifecycle and inventory
 
-Run the default server in the foreground, then use **ls**, **attach --drive**,
-or **stop** from another shell. Closing the attachment leaves the server
+Run the default server in the foreground, then use **ls**, **new**,
+**attach --drive**, or **stop** from another shell. `howl-session new`
+starts one more terminal in the existing session and prints its ID.
+It uses the server's startup command, not client-supplied argv, and shares
+the 16-terminal cap with startup. The CLI targets only the default local
+socket; configured listeners and TCP don't accept creation. If the
+receipt is lost, check `ls` before retrying. Closing the attachment leaves the server
 and child running. **stop** asks that server to shut down even while another
 client is watching. It does not run a PID-file kill.
 

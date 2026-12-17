@@ -43,6 +43,57 @@ pub const manage_status = [4]u8{ 'H', 'S', version, 9 };
 pub const manage_stop = [4]u8{ 'H', 'S', version, 10 };
 /// One receipt; for stop it means the request was accepted.
 pub const manage_ack = [4]u8{ 'H', 'S', version, 11 };
+/// Starts one terminal from the server's startup command, with no client payload.
+pub const manage_new = [4]u8{ 'H', 'S', version, 15 };
+
+/// Exactly one local creation receipt. A refusal never names a terminal.
+pub const NewTerminal = union(enum) {
+    created: u64,
+    limit,
+    failed,
+
+    /// Tag, result code, and big-endian ID (zero on refusal).
+    pub const Bytes = [13]u8;
+    const tag = [4]u8{ 'H', 'S', version, 16 };
+
+    /// Encodes the authoritative creation outcome.
+    pub fn encode(self: NewTerminal) Bytes {
+        var bytes: Bytes = undefined;
+        bytes[0..4].* = tag;
+        bytes[4] = switch (self) {
+            .created => 0,
+            .limit => 1,
+            .failed => 2,
+        };
+        std.mem.writeInt(u64, bytes[5..13], if (self == .created) self.created else 0, .big);
+        return bytes;
+    }
+
+    /// Rejects unknown outcomes and IDs inconsistent with the result.
+    pub fn decode(bytes: *const Bytes) !NewTerminal {
+        if (!std.mem.eql(u8, bytes[0..4], &tag)) return error.InvalidNewReply;
+        const id = std.mem.readInt(u64, bytes[5..13], .big);
+        return switch (bytes[4]) {
+            0 => if (id != 0) .{ .created = id } else error.InvalidNewReply,
+            1 => if (id == 0) .limit else error.InvalidNewReply,
+            2 => if (id == 0) .failed else error.InvalidNewReply,
+            else => error.InvalidNewReply,
+        };
+    }
+};
+
+test "creation receipts require an exact ID and outcome pairing" {
+    const created = (NewTerminal{ .created = 257 }).encode();
+    try std.testing.expectEqual(@as(u64, 257), (try NewTerminal.decode(&created)).created);
+    var malformed = (@as(NewTerminal, .limit)).encode();
+    try std.testing.expect(try NewTerminal.decode(&malformed) == .limit);
+    malformed[12] = 1;
+    try std.testing.expectError(error.InvalidNewReply, NewTerminal.decode(&malformed));
+    malformed = (@as(NewTerminal, .failed)).encode();
+    malformed[4] = 0;
+    try std.testing.expectError(error.InvalidNewReply, NewTerminal.decode(&malformed));
+}
+
 /// Tags used to choose the next bounded message length on a drive socket.
 pub const seen_tag = [4]u8{ 'H', 'S', version, 7 };
 /// One receipt identifying the exact attachment and displayed revision.

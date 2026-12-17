@@ -270,3 +270,15 @@ terminal identity: on a wake, ask every owned PTY for its status. Drain a
 terminal's final output and watch before removing it; other IDs, children
 and attachments stay intact. The last retired child supplies the foreground
 exit status. No runtime spawn API, daemon, or remote rollout is introduced.
+
+## Open a terminal over local management
+
+`new` sends a fixed request with no executable or arguments. The normal
+private Unix management listener starts the server's existing startup argv
+in its sole live session, allocates a fresh ID, and returns one typed receipt.
+A failed launch or full session leaves inventory and existing attachments
+unchanged. No replay occurs on unknown outcome. The child inherits the
+original signal mask; after launch the reactor restores its mask and
+checks every PTY for exits that raced the launch. The current PTY package
+confirms exec synchronously, not by waiting for the program to become
+interactive. Arbitrary client commands and routed creation remain out of scope.

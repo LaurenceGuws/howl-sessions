@@ -19,7 +19,7 @@ cleanup() {
         fi
     done
     rm -f -- "$fixture_dir/private/session.sock" "$fixture_dir/config.lua" "$fixture_dir/client/howl-sessions/config.lua"
-    rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/watch.log" "$fixture_dir/input" \
+    rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/watch.log" "$fixture_dir/input" "$fixture_dir/child" "$fixture_dir/child.off" \
         "$fixture_dir/private/howl-sessions/.server.sock" "$fixture_dir/private/howl-sessions/beta.sock"
     rmdir -- "$fixture_dir/private/howl-sessions" 2>/dev/null || :
     rmdir -- "$fixture_dir/client/howl-sessions" "$fixture_dir/client" "$fixture_dir/private" "$fixture_dir"
@@ -71,6 +71,14 @@ if IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd"; then
 fi
 exec {dev_fd}>&-
 
+exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
+printf 'HS\x07\x0f' >&"$dev_fd"
+if IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd"; then
+    echo 'TCP unexpectedly acknowledged a new terminal' >&2
+    exit 1
+fi
+exec {dev_fd}>&-
+
 printf 'return {servers={lab="tcp://127.0.0.1:%s"}}\n' "$port" > "$client_config"
 [[ $("$cli" ls lab) == $'default\n  1\tterm1' ]]
 
@@ -91,6 +99,9 @@ output=$("$cli" ls 2>&1) || status=$?
 [[ $status == 1 && $output == *"local private server is not available"* ]]
 status=0
 output=$("$cli" attach 2>&1) || status=$?
+[[ $status == 1 && $output == *"local private server is not available"* ]]
+status=0
+output=$("$cli" new 2>&1) || status=$?
 [[ $status == 1 && $output == *"local private server is not available"* ]]
 printf 'return {servers={beta="unix://%s/howl-sessions/beta.sock"}}\n' "$XDG_RUNTIME_DIR" > "$client_config"
 terminal_program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 9;; title-only) printf "\033]2;%s updated\007" "$1";; *) printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line";; esac; done'
@@ -268,3 +279,83 @@ status=0
 timeout -k 1 5 "$server" --terminals 2 -- /usr/bin/bash --noprofile --norc -c 'exit 17' >"$fixture_dir/alpha.log" 2>&1 || status=$?
 [[ $status == 17 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
 echo 'two immediate child exits: exit status preserved and socket removed'
+
+# Open terminals on the running default server, without supplying any argv
+# from the client. An executable with a missing interpreter forces exec to fail.
+cat >"$fixture_dir/child" <<'CHILD'
+#!/usr/bin/bash
+/usr/bin/stty -echo
+while IFS=$' \t' read -r key value; do
+    if [[ $key == SigBlk: ]]; then
+        printf 'pid=%s mask=%s ready\n' "$BASHPID" "$value"
+        break
+    fi
+done <"/proc/$BASHPID/status"
+while IFS= read -r line; do
+    if [[ $line == finish ]]; then exit 12; fi
+    printf 'pid=%s value=%s\n' "$BASHPID" "$line"
+done
+CHILD
+chmod 700 "$fixture_dir/child"
+timeout -k 3 30 "$server" -- "$PWD/$fixture_dir/child" >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+exec {drive_input}<>"$fixture_dir/input"
+"$cli" attach --terminal 1 --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+driver=$!
+wait_for_text "$fixture_dir/drive.log" 'pid=[0-9]+ mask=[0-9a-f]+ ready'
+first=$(grep -m1 -Eo 'pid=[0-9]+' "$fixture_dir/drive.log")
+mask=$(grep -m1 -Eo 'mask=[0-9a-f]+' "$fixture_dir/drive.log")
+[[ $("$cli" new) == 2 ]]
+[[ $("$cli" ls) == $'default\n  1\tterm1\n  2\tterm2' ]]
+"$cli" attach --terminal 2 --watch >"$fixture_dir/watch.log" 2>&1 &
+watcher=$!
+wait_for_text "$fixture_dir/watch.log" "pid=[0-9]+ $mask ready"
+second=$(grep -m1 -Eo 'pid=[0-9]+' "$fixture_dir/watch.log")
+[[ "$first" != "$second" ]]
+kill -TERM "$watcher"
+status=0
+wait "$watcher" || status=$?
+watcher=
+[[ $status == 143 ]]
+"$cli" attach --terminal 2 --input $'finish\n' >/dev/null
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" ls)
+    if [[ $output == $'default\n  1\tterm1' ]]; then break; fi
+    sleep .025
+done
+[[ $output == $'default\n  1\tterm1' ]]
+mv -- "$fixture_dir/child" "$fixture_dir/child.off"
+printf '#!/howl-sessions-smoke-no-such-interpreter\n' >"$fixture_dir/child"
+chmod 700 "$fixture_dir/child"
+status=0
+output=$(timeout 5 "$cli" new 2>&1) || status=$?
+[[ $status == 1 && $output == *"no terminal created"* ]]
+[[ $("$cli" ls) == $'default\n  1\tterm1' ]]
+mv -- "$fixture_dir/child.off" "$fixture_dir/child"
+[[ $("$cli" new) == 3 ]]
+[[ $("$cli" ls) == $'default\n  1\tterm1\n  3\tterm2' ]]
+printf '%s\n' still-driving >&"$drive_input"
+wait_for_text "$fixture_dir/drive.log" "$first value=still-driving"
+[[ $("$cli" stop) == 'local server: stop accepted' ]]
+wait "$alpha"
+alpha=
+wait "$driver"
+driver=
+[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+exec {drive_input}>&-
+echo 'local new: same startup command and mask, failed launch leaves peer and inventory intact, IDs not reused'
+
+# The bound must be enforced on live requests, not just on startup flags.
+timeout -k 3 30 "$server" --terminals 16 -- /usr/bin/bash --noprofile --norc -c 'IFS= read -r ignored' >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+status=0
+output=$(timeout 5 "$cli" new 2>&1) || status=$?
+[[ $status == 1 && $output == *"terminal limit; no terminal created"* ]]
+[[ $("$cli" ls | grep -c $'^  [0-9]*\t') == 16 ]]
+[[ $("$cli" stop) == 'local server: stop accepted' ]]
+wait "$alpha"
+alpha=
+[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+echo 'creation refused at 16 live terminals'

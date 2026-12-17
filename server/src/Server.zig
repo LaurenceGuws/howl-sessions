@@ -195,6 +195,7 @@ allocator: std.mem.Allocator,
 sessions: Sessions,
 wake: Terminal.ChildWake,
 listener: Socket.Listener,
+startup: Terminal.StartOptions,
 hellos: [hello_capacity]?Hello = @splat(null),
 last_attachment: u64 = 0,
 last_exit: Terminal.ChildExit = .{ .code = 0 },
@@ -212,6 +213,7 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
 }
 
 /// On success, owns the listener and the bootstrap session's terminals.
+/// Borrows the startup argv and environment for the server lifetime.
 pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Protocol.Inventory.Caption, count: usize) !Server {
     if (count == 0 or count > max_terminals_per_session) return error.InvalidTerminalCount;
     var sessions: Sessions = .{};
@@ -226,7 +228,7 @@ pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, sess
     errdefer wake.deinit();
     // A child may already have exited before the signal mask was installed.
     for (entries) |entry| try entry.terminal.observeChildExit();
-    return .{ .allocator = allocator, .sessions = sessions, .wake = wake, .listener = listener };
+    return .{ .allocator = allocator, .sessions = sessions, .wake = wake, .listener = listener, .startup = options };
 }
 
 /// Releases pending sockets, the listener, and the owned terminals.
@@ -418,7 +420,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     const manage = self.named_management and self.listener.endpoint == .unix;
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
-    if (kind == null and !status and !stop and !inventory) {
+    const create = manage and std.mem.startsWith(u8, &Protocol.manage_new, prefix);
+    if (kind == null and !status and !stop and !create and !inventory) {
         self.closeHello(slot);
         return false;
     }
@@ -430,6 +433,16 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
             return false;
         };
         hello.received = 0;
+        return false;
+    }
+    if (create) {
+        const reply = self.allocator.alloc(u8, @sizeOf(Protocol.NewTerminal.Bytes)) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        hello.reply = reply;
+        hello.received = 0;
+        reply[0..@sizeOf(Protocol.NewTerminal.Bytes)].* = (try self.newTerminal()).encode();
         return false;
     }
     if (status or stop) {
@@ -462,6 +475,22 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     slot.* = null; // This terminal now owns the descriptor.
     try self.queueSnapshot(entry, &entry.peer.?);
     return false;
+}
+
+fn newTerminal(self: *Server) !Protocol.NewTerminal {
+    const session = &self.sessions.items.items[0];
+    if (session.terminals.items.len == max_terminals_per_session) return .limit;
+    const result: Protocol.NewTerminal = launched: {
+        self.wake.restoreBeforeSpawn();
+        defer self.wake.blockAfterSpawn();
+        const entry = self.sessions.startTerminal(self.allocator, session.name, self.startup) catch break :launched .failed;
+        break :launched .{ .created = @backingInt(entry.id) };
+    };
+    // A concurrent exit can lose its notification while the mask is restored.
+    // Recheck all PTYs, including on failed exec, before returning to poll.
+    for (self.sessions.items.items) |*current| for (current.terminals.items) |*entry|
+        try entry.terminal.observeChildExit();
+    return result;
 }
 
 fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {

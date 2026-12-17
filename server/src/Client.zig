@@ -136,6 +136,20 @@ pub fn manage(path: Socket.Path, stop: bool, deadline: Socket.Deadline) !void {
         return if (stop) error.StopOutcomeUnknown else error.InvalidManagementReply;
 }
 
+/// Creates a terminal on an account-private management socket and returns its ID.
+pub fn newTerminal(path: Socket.Path, deadline: Socket.Deadline) !u64 {
+    const fd = try connect(.{ .unix = path }, deadline);
+    defer Socket.close(fd);
+    try writeAll(fd, deadline, &Protocol.manage_new);
+    var receipt: Protocol.NewTerminal.Bytes = undefined;
+    readAll(fd, deadline, &receipt) catch return error.NewOutcomeUnknown;
+    return switch (Protocol.NewTerminal.decode(&receipt) catch return error.NewOutcomeUnknown) {
+        .created => |id| id,
+        .limit => error.TerminalLimit,
+        .failed => error.TerminalStartFailed,
+    };
+}
+
 /// Reads one server inventory without creating a terminal attachment.
 pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, out: *std.Io.Writer) !void {
     try writeAll(fd, deadline, &Protocol.Inventory.request);

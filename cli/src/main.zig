@@ -7,7 +7,7 @@ const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { attach, ls, stop, completion };
+const Action = enum { attach, ls, new, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -51,6 +51,12 @@ const host_commands = [_]G.Command{ .{
     .help_standalone = true,
     .arguments = &.{server_argument},
     .options = &server_options,
+}, .{
+    .name = "new",
+    .description = "Open another terminal on the local server",
+    .action = .new,
+    .delimiter = .forbidden,
+    .help_standalone = true,
 }, .{
     .name = "stop",
     .description = "Request shutdown of the local foreground server",
@@ -142,6 +148,20 @@ pub fn main(init: std.process.Init) !u8 {
                         };
                     };
                 },
+                .new => {
+                    const id = newTerminal(init) catch |err| {
+                        try reportError(init, "new", switch (err) {
+                            error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
+                            error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available",
+                            error.TerminalLimit => "session is at its terminal limit; no terminal created",
+                            error.TerminalStartFailed => "server could not start its configured command; no terminal created",
+                            error.NewOutcomeUnknown => "creation acknowledgment missing; check ls before retrying",
+                            else => @errorName(err),
+                        });
+                        return 1;
+                    };
+                    try writer.print("{d}\n", .{id});
+                },
                 .stop => {
                     const name = if (call.argument(0)) |value| value.text else null;
                     stopSession(init, name, writer) catch |err| {
@@ -203,6 +223,14 @@ fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) 
         break :blk id;
     } else null;
     return Attach.attach(init, try Config.select(init, server, config), ssh_config, mode, terminal, out);
+}
+
+fn newTerminal(init: std.process.Init) !u64 {
+    const path = Socket.localServerPath(init.environ_map.get("XDG_RUNTIME_DIR"), false) catch |err| switch (err) {
+        error.FileNotFound => return error.LocalServerUnavailable,
+        else => return err,
+    };
+    return Client.newTerminal(path, try Socket.Deadline.start(3000));
 }
 
 fn stopSession(init: std.process.Init, name: ?[]const u8, out: *std.Io.Writer) !void {

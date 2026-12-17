@@ -157,7 +157,7 @@ pub const ChildWake = struct {
     fd: linux.fd_t,
     previous_mask: linux.sigset_t,
 
-    /// Opens after spawning, so the child never inherits this signal mask.
+    /// Opens after bootstrapping, so those children inherit the original mask.
     pub fn open() !ChildWake {
         var mask = linux.sigemptyset();
         linux.sigaddset(&mask, .CHLD);
@@ -169,6 +169,19 @@ pub const ChildWake = struct {
         if (linux.errno(opened) != .SUCCESS) return error.SignalFdFailed;
         const fd: linux.fd_t = @intCast(opened);
         return .{ .fd = fd, .previous_mask = previous_mask };
+    }
+
+    /// Lets a new child inherit the original mask, not the reactor's block.
+    pub fn restoreBeforeSpawn(self: *const ChildWake) void {
+        restoreMask(&self.previous_mask);
+    }
+
+    /// Restores the reactor block; the caller must then reobserve every child.
+    pub fn blockAfterSpawn(self: *const ChildWake) void {
+        var mask = self.previous_mask;
+        linux.sigaddset(&mask, .CHLD);
+        const result = linux.sigprocmask(linux.SIG.SETMASK, &mask, null);
+        std.debug.assert(linux.errno(result) == .SUCCESS);
     }
 
     /// Closes the wake descriptor and restores the calling thread's mask.
