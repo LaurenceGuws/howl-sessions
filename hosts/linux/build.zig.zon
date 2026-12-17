@@ -1,0 +1,18 @@
+.{
+    .name = .howl_sessions_linux,
+    .version = "0.0.0",
+    .fingerprint = 0x072162935c4910e1,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .client = .{ .path = "../../client" },
+        .hopward = .{
+            .url = "git+https://github.com/LaurenceGuws/hopward.git#fe4fb4d167345c9af3cb89dbf1246dd99601b3c3",
+            .hash = "hopward-0.1.1-dev-fTqjH9L_BgDeTcumOAnWv5IelH6BiihjwAL3JLXsF6RI",
+        },
+        .cli_mod = .{
+            .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0",
+            .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "Attach.zig", "Drive.zig" },
+}

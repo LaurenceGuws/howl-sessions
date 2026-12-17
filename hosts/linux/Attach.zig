@@ -1,6 +1,6 @@
 //! Linux host entry point for attach, watch and drive.
 const std = @import("std");
-const Client = @import("Client.zig");
+const Client = @import("session_client");
 const Drive = @import("Drive.zig");
 const Hopward = @import("hopward");
 const Socket = @import("session_socket");

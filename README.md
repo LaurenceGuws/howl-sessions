@@ -134,17 +134,23 @@ Howl's local application is independent. Howl Sessions does not own VT parsing,
 fonts, rendering, a local desktop or process primitives. It owns when terminals
 are created, attached, detached, serviced, recovered and destroyed.
 
-## Source owners
+## Source and build owners
 
 - server/ owns the PTY, canonical VT, config, attachments and foreground lifetime.
-- hosts/linux/ owns local stdin, display and the network client.
-- protocol/ owns wire values and their validation, without PTY, Lua or host imports.
-- transport/ owns Linux stream endpoints and deadline primitives.
-- cmd/ composes the public server and host entry points in one executable.
+  Its own build produces **howl-session-server**. It imports the client package's
+  wire and socket modules, not the client or Linux host.
+- hosts/linux/ owns terminal input, display and the Linux CLI. Its own build
+  produces an attach-only **howl-session**. Its build has no PTY, VT or Lua.
+- client/ owns the client operations, wire values and socket primitives, with
+  separate exports so the server need not pull in the client implementation.
+  It has no server or UI imports.
+- The checkout's top-level build still produces the combined **howl-session**
+  for development and runs the three roots' checks alongside its CLI tests.
 
-The Linux host imports only the protocol, stream endpoints and the Hopward module. It
-cannot import the server, PTY or VT by module name. The server has no Linux-host
-import. There are no placeholder platform roots.
+Run **zig build check test** at any root. Run **zig build install** in
+**server/** or **hosts/linux/** to build the corresponding standalone
+executable. The standalone server uses **--config FILE -- /absolute/program**;
+it does not take a **serve** subcommand. The top-level CLI still does.
 
 ## First design to challenge
 

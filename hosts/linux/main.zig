@@ -2,7 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
-const Foreground = @import("session_foreground");
+const Foreground = if (build_options.with_server) @import("session_foreground") else void;
 const Host = @import("session_linux_host");
 
 const Action = enum { attach, attach_route, attach_socket, completion, serve };
@@ -19,81 +19,85 @@ const attach_relations: []const cli.Relation = &.{
     .{ .kind = .conflicts, .option = "drive", .other = "resize" },
 };
 
+const serve_command: G.Command = .{
+    .name = "serve",
+    .description = "Run one terminal in the foreground using Lua config",
+    .action = .serve,
+    .forward = true,
+    .help_standalone = true,
+    .options = &.{.{
+        .name = "config",
+        .kind = .text,
+        .required = true,
+        .description = "Startup Lua config path",
+    }},
+    .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
+};
+
+const host_commands = [_]G.Command{ .{
+    .name = "attach",
+    .description = "Read or watch snapshots, or submit one input or resize",
+    .action = .attach,
+    .help_standalone = true,
+    .delimiter = .forbidden,
+    .options = &.{ .{
+        .name = "input",
+        .kind = .text,
+        .value_syntax = .literal,
+        .inherited = true,
+        .description = "Queue one literal input chunk; no newline is added",
+    }, .{
+        .name = "resize",
+        .kind = .text,
+        .value_name = "ROWSxCOLS",
+        .inherited = true,
+        .description = "Resize the current terminal (rows first)",
+    }, .{
+        .name = "watch",
+        .inherited = true,
+        .description = "Stay attached for read-only updates",
+    }, .{
+        .name = "drive",
+        .inherited = true,
+        .description = "Stay attached and forward standard input",
+    } },
+    .relations = attach_relations,
+    .arguments = &.{
+        .{ .name = "IPV4", .description = "Numeric IPv4 address" },
+        .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
+    },
+    .children = &.{ .{
+        .name = "route",
+        .description = "Attach through an already active Hopward route",
+        .action = .attach_route,
+        .delimiter = .forbidden,
+        .help_standalone = true,
+        .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
+    }, .{
+        .name = "socket",
+        .description = "Attach to a same-account Unix socket",
+        .action = .attach_socket,
+        .delimiter = .forbidden,
+        .help_standalone = true,
+        .arguments = &.{.{ .name = "PATH", .description = "Absolute Unix socket pathname" }},
+    } },
+}, .{
+    .name = "completion",
+    .description = "Generate a sourceable shell completion script",
+    .action = .completion,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .arguments = &.{.{
+        .name = "SHELL",
+        .description = "Native shell adapter",
+        .choices = cli.enumChoices(Shell),
+    }},
+} };
+
 const root: G.Command = .{
     .name = "howl-session",
     .description = "Howl Sessions",
-    .children = &.{ .{
-        .name = "serve",
-        .description = "Run one terminal in the foreground using Lua config",
-        .action = .serve,
-        .forward = true,
-        .help_standalone = true,
-        .options = &.{.{
-            .name = "config",
-            .kind = .text,
-            .required = true,
-            .description = "Startup Lua config path",
-        }},
-        .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
-    }, .{
-        .name = "attach",
-        .description = "Read or watch snapshots, or submit one input or resize",
-        .action = .attach,
-        .help_standalone = true,
-        .delimiter = .forbidden,
-        .options = &.{ .{
-            .name = "input",
-            .kind = .text,
-            .value_syntax = .literal,
-            .inherited = true,
-            .description = "Queue one literal input chunk; no newline is added",
-        }, .{
-            .name = "resize",
-            .kind = .text,
-            .value_name = "ROWSxCOLS",
-            .inherited = true,
-            .description = "Resize the current terminal (rows first)",
-        }, .{
-            .name = "watch",
-            .inherited = true,
-            .description = "Stay attached for read-only updates",
-        }, .{
-            .name = "drive",
-            .inherited = true,
-            .description = "Stay attached and forward standard input",
-        } },
-        .relations = attach_relations,
-        .arguments = &.{
-            .{ .name = "IPV4", .description = "Numeric IPv4 address" },
-            .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
-        },
-        .children = &.{ .{
-            .name = "route",
-            .description = "Attach through an already active Hopward route",
-            .action = .attach_route,
-            .delimiter = .forbidden,
-            .help_standalone = true,
-            .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
-        }, .{
-            .name = "socket",
-            .description = "Attach to a same-account Unix socket",
-            .action = .attach_socket,
-            .delimiter = .forbidden,
-            .help_standalone = true,
-            .arguments = &.{.{ .name = "PATH", .description = "Absolute Unix socket pathname" }},
-        } },
-    }, .{
-        .name = "completion",
-        .description = "Generate a sourceable shell completion script",
-        .action = .completion,
-        .delimiter = .forbidden,
-        .help_standalone = true,
-        .arguments = &.{.{
-            .name = "SHELL",
-            .description = "Native shell adapter",
-            .choices = cli.enumChoices(Shell),
-        }},
-    } },
+    .children = if (build_options.with_server) &([_]G.Command{serve_command} ++ host_commands) else &host_commands,
 };
 
 /// Dispatches the shared grammar and foreground server.
@@ -168,6 +172,7 @@ pub fn main(init: std.process.Init) !u8 {
                     };
                 },
                 .serve => {
+                    if (!build_options.with_server) return 2;
                     const config = call.option("config").?.text;
                     return Foreground.serve(init, config, call.forwarded, writer) catch |err| {
                         const message = switch (err) {
