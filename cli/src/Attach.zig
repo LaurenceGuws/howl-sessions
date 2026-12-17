@@ -6,30 +6,43 @@ const Hopward = @import("hopward");
 const Config = @import("Config.zig");
 const Socket = Client.Socket;
 
-/// Local sockets and caller-owned remote routes have different cleanup owners.
-pub const Address = union(enum) {
-    local: Socket.Endpoint,
-    remote: struct { name: []const u8, config: []const u8, ssh_config: ?[]const u8 },
-};
-
 /// Choose a single one-shot action, a read-only watch, or duplex drive.
 pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory };
 
 /// Connects once and owns the transport until the chosen attach mode returns.
-pub fn attach(init: std.process.Init, address: Address, mode: Mode, out: *std.Io.Writer) !void {
+pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, out: *std.Io.Writer) !void {
     if (mode == .once and mode.once == .input and
         (mode.once.input.len == 0 or mode.once.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
     switch (address) {
         .local => |endpoint| {
+            if (ssh_config != null) return error.SshServerRequired;
             const deadline = try Socket.Deadline.start(3000);
             const fd = try Client.connect(endpoint, deadline);
             defer Socket.close(fd);
             return run(init, fd, deadline, mode, out);
         },
         .remote => |remote| {
-            const plan = try Config.read(init.io, remote.config);
+            var draft: Hopward.route_config.Draft = .{};
+            const transport = try draft.add_transport(0);
+            try transport.name.set("ssh");
+            transport.has_name = true;
+            transport.kind = .ssh;
+            transport.has_kind = true;
+            transport.ssh_alias = remote.alias;
+            transport.has_ssh_alias = true;
+            const route = try draft.add_route(0);
+            try route.name.set("server");
+            route.has_name = true;
+            try route.transport.set("ssh");
+            route.has_transport = true;
+            route.destination_host = remote.host;
+            route.has_destination_host = true;
+            route.destination_port = remote.port;
+            route.has_destination_port = true;
+            var diagnostic: Hopward.route_config.Diagnostic = .{};
+            const plan = try draft.resolve(&diagnostic);
             const deadline = try Socket.Deadline.start(3000);
-            var connection = try Hopward.Connection.open(init.io, &plan, remote.name, remote.ssh_config);
+            var connection = try Hopward.Connection.open(init.io, &plan, "server", ssh_config);
             defer connection.close(init.io);
             return run(init, connection.descriptor(), deadline, mode, out);
         },

@@ -35,8 +35,7 @@ A loopback example:
 
     return { listen = { host = "127.0.0.1", port = 0 } }
 
-There is no implicit endpoint or DNS lookup. Literal non-loopback addresses are
-accepted as config data; the foreground command refuses them until peer
+Literal non-loopback bind addresses are accepted as config data; the foreground command refuses them until peer
 authentication is implemented. The Lua
 VM exposes no standard libraries or host I/O to config, is budgeted, and
 closes before bind. The published lua-mod dependency owns protected execution,
@@ -44,16 +43,19 @@ budgets, and typed table iteration; server/src/Config.zig owns the Sessions sche
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` stages both executables in `zig-out/bin/`.
-The host exposes help, version, grammar discovery and shell completion. Start the server with:
+The host exposes help, version, grammar discovery and shell completion.
+Start the local server on its default private Unix socket:
 
-    zig-out/bin/howl-session-server --config server.lua -- /usr/bin/bash
+    zig-out/bin/howl-session-server -- /usr/bin/bash
+
+Pass **--config server.lua** only when selecting a different bind endpoint.
 
 The command prints its actual endpoint and runs a single child in the
 foreground. It exits with the child's status after draining output.
 SIGINT/SIGTERM close the listener and release the child. A separate command
 can read one development snapshot from the printed endpoint:
 
-    zig-out/bin/howl-session attach 127.0.0.1 --port 4712
+    zig-out/bin/howl-session attach
 
 The versioned handshake must finish before any snapshot is sent. Version 6
 returns a new attachment ID, the terminal revision, geometry, cursor and the
@@ -66,7 +68,7 @@ The server holds one owned frame with a send deadline. Styling and line
 presentation are not encoded yet. Plain attach is read-only. Use an optional
 literal input chunk to queue one request on the same attachment:
 
-    howl-session attach 127.0.0.1 --port 4712 --input "$input_bytes"
+    howl-session attach --input "$input_bytes"
 
 No newline is added. The request is limited to 4 KiB and must arrive in full
 before any bytes are queued. A receipt means accepted by the terminal queue,
@@ -74,13 +76,13 @@ not executed by the child. No automatic replay occurs after disconnect.
 The snapshot is captured before the input; a fresh attach reads the newer
 view. Resize is a separate one-shot action and conflicts with input:
 
-    howl-session attach 127.0.0.1 --port 4712 --resize 30x100
+    howl-session attach --resize 30x100
 
 The server bounds the new geometry before mutation, prepares the VT, updates
 the PTY, then commits the VT. An accepted receipt means both now agree. A plain
 attach never resizes the child. For continuous read-only views use:
 
-    howl-session attach 127.0.0.1 --port 4712 --watch
+    howl-session attach --watch
 
 The watch blocks when the VT is unchanged. It acknowledges a frame only after
 printing it, and the server sends only the latest changed view once that
@@ -89,7 +91,7 @@ acknowledgment expires. A final changed view is drained on child exit.
 Watch itself cannot submit input or resize. To drive one child interactively
 over the same connection, use:
 
-    howl-session attach 127.0.0.1 --port 4712 --drive
+    howl-session attach --drive
 
 Drive forwards standard input and prints live snapshots. Input receipts and
 display credits are separate, so input can keep moving while the display is
@@ -98,44 +100,42 @@ not change local tty modes. EOF on stdin stops forwarding, not the child.
 Disconnect never replays input. Live resize and terminal-style rendering
 are not part of this cut.
 
-To attach through a named route, give the CLI its own bounded, startup-only
-Lua catalog:
+## Select a server
 
-    howl-session attach lab/session --remote --config routes.lua --drive
+**attach** and **ls** use the same selector. No argument opens the private
+local server at **$XDG_RUNTIME_DIR/howl-sessions/.server.sock**. A missing
+socket is an error, not an empty inventory. A name looks up the entry in
+the client Lua config: **$XDG_CONFIG_HOME/howl-sessions/config.lua**, or
+**~/.config/howl-sessions/config.lua** when XDG_CONFIG_HOME is unset.
+Use **--config FILE** to select a different client Lua file for a named
+server.
 
     return {
-      transports = { lab = { kind = "direct" } },
-      routes = {
-        ["lab/session"] = { transport = "lab", destination_host = "127.0.0.1", destination_port = 4712 },
+      servers = {
+        -- A socket on this machine, including one already forwarded by SSH.
+        office = "unix:///run/user/1000/howl-forward/office.sock",
+        -- SSH alias "brommer"; the destination is loopback on Brommer.
+        lab = "ssh+tcp://brommer/127.0.0.1:4712",
+        -- A direct loopback development listener on this machine.
+        dev = "tcp://127.0.0.1:4712",
       },
     }
 
-A transport is either direct loopback or SSH. For SSH use
-{ kind = "ssh", ssh_alias = "my-openssh-alias" } and the destination reachable
-from that SSH host. OpenSSH uses the normal user trust configuration, or an
-explicit absolute --ssh-config path when supplied. No listening port is
-created on the client. SSH routes use OpenSSH -W for TCP only; they do not
-forward Unix sockets or enable an external Sessions listener.
+    howl-session ls
+    howl-session ls office
+    howl-session attach office --drive
+    howl-session attach lab --drive
 
-The CLI validates and copies the named route catalog, closes Lua, and borrows
-the connected stream from the pinned Hopward library for one attachment.
-The same wire operations serve observe, input, resize, watch and drive. The
-connection and any OpenSSH process belong to this invocation: no resident,
-shared route state, fallback, or retry. A connection attempt is not proof of
-a successful Sessions handshake.
+The CLI copies and validates the configured endpoints, then closes Lua.
+An unknown name is an error. There is no scan or fallback. **ls** reads
+one inventory, which may legitimately be empty. It never takes control
+of a terminal.
 
-For same-account use, put the socket in an existing private directory owned
-by the account, preferably under its OS-managed runtime directory:
-
-    return { listen = { socket = "/run/user/1000/howl-private/session.sock" } }
-
-Start with that Lua config, then attach with:
-
-    howl-session attach /run/user/1000/howl-private/session.sock --socket --drive
-
-This Unix path also works with an operator-provisioned private OpenSSH
-StreamLocal forward and remains separate from attach --remote. Its same-account
-checks and the server listener admission policy are unchanged.
+Hopward owns the SSH stream for an ssh+tcp URI. OpenSSH uses the normal
+user trust configuration, or the explicit absolute **--ssh-config** file.
+No client listener is created. SSH -W carries TCP only; the unix URI
+opens an existing owner-private socket, including an operator-provisioned
+StreamLocal forward. A named URI does not change server listener admission.
 
 This mode opens no TCP listener. The server creates a mode-0600 socket, checks
 the peer UID, and refuses any occupied pathname. The client also checks the
@@ -171,46 +171,25 @@ below is still the development
 entrypoint. Inventory can report the hierarchy, but multi-terminal service
 and selecting a terminal over the wire are later steps. This does not add new client config keys.
 
-## Local named terminals
+## Local lifecycle and inventory
 
-Start each terminal in its own foreground server (two shells or a supervisor
-you already use):
+Run the default server in the foreground, then use **ls**, **attach --drive**,
+or **stop** from another shell. Closing the attachment leaves the server
+and child running. **stop** asks that server to shut down even while another
+client is watching. It does not run a PID-file kill.
 
-    howl-session-server --name work -- /usr/bin/bash
-    howl-session-server --name logs -- /usr/bin/bash
+**howl-session-server --name NAME** can still launch a separate foreground
+development server under **$XDG_RUNTIME_DIR/howl-sessions/NAME.sock**.
+Name those endpoints explicitly with unix URIs to inspect or attach to
+them; neither command scans their directory. **stop NAME** still addresses
+that exact local development socket. A duplicate name is refused before
+starting a child, and no socket owned by another process is reclaimed.
 
-From another shell:
-
-    howl-session list
-    howl-session attach work --drive
-    howl-session stop work
-
-Each name owns a Unix socket under the account's private
-$XDG_RUNTIME_DIR/howl-sessions directory. Names never refer to a PID.
-List probes readiness without taking the attachment, and reports stale or
-unreachable sockets as unavailable. A duplicate name refuses to start the
-new child. No socket is automatically reclaimed from another process.
-
-Detach by closing the client; it doesn't terminate the server or child.
-Reattaching by name reads the same live terminal. Stop requests shutdown
-from that exact named server, even while another client is watching. An
-accepted stop is a shutdown receipt, not a child exit code. This slice
-does not background the foreground server for you, survive a server
-restart, or expose the named management requests on TCP. For remote work,
-use an operator-created private StreamLocal route when account isolation
-matters; Hopward's TCP connection only carries the existing wire.
-
-## Read the server inventory
-
-    howl-session attach work --inventory
-
-This reads the selected server without taking a terminal attachment. Each
-session lists its terminals in order, with stable IDs and a display caption.
-A server started with --label uses that shared caption for its initial tab;
-otherwise the existing VT title is read. An empty title renders as termN.
-The inventory is a snapshot, not a subscription or a rename API. The
-foreground server still boots one terminal even though the response
-represents the complete session and terminal hierarchy.
+Inventory lists the selected server's sessions, stable terminal IDs, and
+effective tab captions in order. **--label** on server startup sets a
+shared caption; otherwise inventory reads the current VT title, with
+termN as the fallback. Inventory is a snapshot, not a subscription or
+rename API. The foreground server still boots one terminal.
 
 ## Source and build owners
 

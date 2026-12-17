@@ -17,14 +17,17 @@ cleanup() {
             wait "$job" || :
         fi
     done
-    rm -f -- "$fixture_dir/private/session.sock" "$fixture_dir/config.lua" "$fixture_dir/routes.lua"
+    rm -f -- "$fixture_dir/private/session.sock" "$fixture_dir/config.lua" "$fixture_dir/client/howl-sessions/config.lua"
     rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/input" \
-        "$fixture_dir/private/howl-sessions/alpha.sock" "$fixture_dir/private/howl-sessions/beta.sock"
+        "$fixture_dir/private/howl-sessions/.server.sock" "$fixture_dir/private/howl-sessions/beta.sock"
     rmdir -- "$fixture_dir/private/howl-sessions" 2>/dev/null || :
-    rmdir -- "$fixture_dir/private" "$fixture_dir"
+    rmdir -- "$fixture_dir/client/howl-sessions" "$fixture_dir/client" "$fixture_dir/private" "$fixture_dir"
 }
 trap cleanup EXIT
 mkdir -m 700 "$fixture_dir/private"
+export XDG_CONFIG_HOME="$PWD/$fixture_dir/client"
+mkdir -p "$XDG_CONFIG_HOME/howl-sessions"
+client_config="$XDG_CONFIG_HOME/howl-sessions/config.lua"
 
 # Keep the AF_UNIX pathname short even in deeply nested checkouts.
 exec {dir_fd}<"$fixture_dir"
@@ -39,7 +42,9 @@ pid=$fixture_PID
 read -r -t 5 listening endpoint <&"${fixture[0]}"
 [[ $listening == listening && $endpoint == "unix:$socket" && -S $socket ]]
 [[ $(stat -c '%a:%u' "$socket") == "600:$UID" ]]
-output=$(timeout 5 "$cli" attach "$socket" --socket --input $'done\n')
+printf 'return {servers={office="unix://%s"}}\n' "$socket" > "$client_config"
+[[ $("$cli" ls office --config "$client_config") == $'default\n  1\tterm1' ]]
+output=$(timeout 5 "$cli" attach office --input $'done\n')
 [[ $output == *"input queued"* ]]
 status=0
 wait "$pid" || status=$?
@@ -65,15 +70,13 @@ if IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd"; then
 fi
 exec {dev_fd}>&-
 
-printf 'return { transports={loop={kind="direct"}}, routes={["lab/session"]={transport="loop",destination_host="127.0.0.1",destination_port=%s}} }\n' "$port" > "$fixture_dir/routes.lua"
-
-output=$(timeout 5 "$cli" attach 127.0.0.1 --port "$port")
-[[ $output == attachment* ]]
+printf 'return {servers={lab="tcp://127.0.0.1:%s"}}\n' "$port" > "$client_config"
+[[ $("$cli" ls lab) == $'default\n  1\tterm1' ]]
 
 status=0
-output=$(timeout 5 "$cli" attach lab/unknown --remote --config "$fixture_dir/routes.lua" 2>&1) || status=$?
-[[ $status == 1 && $output == *"Hopward does not know that route"* ]]
-output=$(timeout 5 "$cli" attach lab/session --remote --config "$fixture_dir/routes.lua" --input $'routed\n')
+output=$(timeout 5 "$cli" ls unknown 2>&1) || status=$?
+[[ $status == 1 && $output == *"unknown server in client Lua config"* ]]
+output=$(timeout 5 "$cli" attach lab --input $'routed\n')
 [[ $output == *"input queued"* ]]
 status=0
 wait "$pid" || status=$?
@@ -82,9 +85,15 @@ pid=
 
 pid=
 export XDG_RUNTIME_DIR="/proc/$BASHPID/fd/$dir_fd/private"
-[[ -z $("$cli" list) ]]
+status=0
+output=$("$cli" ls 2>&1) || status=$?
+[[ $status == 1 && $output == *"local private server is not available"* ]]
+status=0
+output=$("$cli" attach 2>&1) || status=$?
+[[ $status == 1 && $output == *"local private server is not available"* ]]
+printf 'return {servers={beta="unix://%s/howl-sessions/beta.sock"}}\n' "$XDG_RUNTIME_DIR" > "$client_config"
 terminal_program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 9;; title-only) printf "\033]2;%s updated\007" "$1";; *) printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line";; esac; done'
-timeout -k 3 30 "$server" --name alpha --label Build -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ alpha >"$fixture_dir/alpha.log" 2>&1 &
+timeout -k 3 30 "$server" --label Build -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ alpha >"$fixture_dir/alpha.log" 2>&1 &
 alpha=$!
 timeout -k 3 30 "$server" --name beta -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ beta >"$fixture_dir/beta.log" 2>&1 &
 beta=$!
@@ -101,12 +110,12 @@ wait_for_text() {
 }
 wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 wait_for_text "$fixture_dir/beta.log" '^listening unix:'
-[[ $("$cli" list) == $'alpha\trunning\nbeta\trunning' ]]
+[[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
 [[ $(stat -c '%a:%u' "$XDG_RUNTIME_DIR/howl-sessions") == "700:$UID" ]]
-[[ $(stat -c '%a:%u' "$XDG_RUNTIME_DIR/howl-sessions/alpha.sock") == "600:$UID" ]]
+[[ $(stat -c '%a:%u' "$XDG_RUNTIME_DIR/howl-sessions/.server.sock") == "600:$UID" ]]
 
 status=0
-output=$("$server" --name alpha -- /path/that/must/not/start 2>&1) || status=$?
+output=$("$server" --name beta -- /path/that/must/not/start 2>&1) || status=$?
 [[ $status == 1 && $output == *"pathname already exists"* ]]
 status=0
 output=$("$server" --name ../escape -- /path/that/must/not/start 2>&1) || status=$?
@@ -114,26 +123,26 @@ output=$("$server" --name ../escape -- /path/that/must/not/start 2>&1) || status
 
 mkfifo -- "$fixture_dir/input"
 exec {drive_input}<>"$fixture_dir/input"
-"$cli" attach alpha --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ ready'
 alpha_identity=$(grep -Eo 'alpha pid=[0-9]+' "$fixture_dir/drive.log" | head -1)
 printf '%s\n' first >&"$drive_input"
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
-[[ $("$cli" list) == $'alpha\trunning\nbeta\trunning' ]]
+[[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
 # Inventory uses a separate connection while drive owns the terminal.
-[[ $("$cli" attach alpha --inventory) == $'alpha\n  1\t1 · Build' ]]
-[[ $("$cli" attach alpha --inventory) == $'alpha\n  1\t1 · Build' ]]
+[[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
+[[ $("$cli" ls) == $'default\n  1\t1 · Build' ]]
 
 for ((tries=0;tries<120;tries++)); do
-    output=$("$cli" attach beta --inventory)
+    output=$("$cli" ls beta)
     if [[ $output == $'beta\n  1\t1 · beta title' ]]; then break; fi
     sleep .025
 done
 [[ $output == $'beta\n  1\t1 · beta title' ]]
 "$cli" attach beta --input $'title-only\n' >/dev/null
 for ((tries=0;tries<120;tries++)); do
-    output=$("$cli" attach beta --inventory)
+    output=$("$cli" ls beta)
     if [[ $output == $'beta\n  1\t1 · beta updated' ]]; then break; fi
     sleep .025
 done
@@ -145,24 +154,30 @@ status=0
 wait "$driver" || status=$?
 driver=
 [[ $status == 143 ]]
-output=$(timeout 5 "$cli" attach alpha)
+output=$(timeout 5 "$cli" attach)
 [[ $output == *"$alpha_identity value=first"* && $output != *"beta pid="* ]]
 
-"$cli" attach alpha --watch >"$fixture_dir/drive.log" 2>&1 &
+"$cli" attach --watch >"$fixture_dir/drive.log" 2>&1 &
 driver=$!
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
-[[ $("$cli" stop alpha) == 'alpha: stop accepted' ]]
+[[ $("$cli" stop) == 'local server: stop accepted' ]]
 wait "$alpha"
 alpha=
 wait "$driver"
 driver=
-[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/alpha.sock" ]]
-[[ $("$cli" list) == $'beta\trunning' ]]
+[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+status=0
+output=$("$cli" ls 2>&1) || status=$?
+[[ $status == 1 && $output == *"local private server is not available"* ]]
+[[ $("$cli" ls beta) == $'beta\n  1\t1 · beta updated' ]]
 output=$(timeout 5 "$cli" attach beta --input $'finish\n')
 [[ $output == *"beta pid="* && $output == *"input queued"* ]]
 status=0
 wait "$beta" || status=$?
 beta=
-[[ $status == 9 && -z $("$cli" list) ]]
+[[ $status == 9 ]]
+status=0
+output=$("$cli" ls beta 2>&1) || status=$?
+[[ $status == 1 && $output == *"could not connect to the selected server"* ]]
 exec {drive_input}>&-
-echo 'named lifecycle and inventory: same child on reattach, shared label, VT title-only change, peer survives stop'
+echo 'two selected servers, not a local scan; lifecycle and inventory: same child on reattach, shared label, VT title-only change, peer survives stop'

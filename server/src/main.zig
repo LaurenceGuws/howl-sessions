@@ -11,7 +11,7 @@ const G = cli.Grammar(enum { serve });
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 const root: G.Command = .{
     .name = "howl-session-server",
-    .description = "Run one named local terminal or a configured terminal in the foreground",
+    .description = "Run a foreground Sessions server; defaults to the private local socket",
     .action = .serve,
     .forward = true,
     .help_standalone = true,
@@ -20,7 +20,7 @@ const root: G.Command = .{
         .{ .name = "name", .kind = .text, .description = "Private local session name" },
         .{ .name = "label", .kind = .text, .description = "Shared tab caption for the initial terminal" },
     },
-    .examples = &.{ "howl-session-server --name work -- /usr/bin/bash", "howl-session-server --config server.lua -- /usr/bin/bash" },
+    .examples = &.{ "howl-session-server -- /usr/bin/bash", "howl-session-server --config server.lua -- /usr/bin/bash" },
 };
 
 /// Runs the standalone foreground server with the same config and child argv.
@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !u8 {
             var buf: [1024]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(init.io, &buf);
             const message = switch (err) {
-                error.ExactEndpointSelectionRequired => "choose exactly one of --name or --config",
+                error.ExactEndpointSelectionRequired => "choose at most one of --name or --config",
                 error.InvalidCaption => "label must be printable UTF-8 up to 96 bytes",
                 error.InvalidSessionName => "use a 1–32 character local name (letters, digits, hyphens or underscores)",
                 error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
@@ -92,14 +92,17 @@ test {
 /// Runs one explicit config or local name and argv, returning the child's shell exit status.
 fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, caption: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
-    if ((config_path == null) == (name == null)) return error.ExactEndpointSelectionRequired;
+    if (config_path != null and name != null) return error.ExactEndpointSelectionRequired;
     const label = try Protocol.Inventory.Caption.parse(caption);
     const session_name = try Socket.SessionName.parse(name orelse "default");
     const endpoint: Socket.Endpoint = if (name != null) named: {
         const directory = try Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), true);
         defer directory.deinit();
         break :named .{ .unix = try directory.endpoint(session_name) };
-    } else (try Config.read(init.io, config_path.?)).listen;
+    } else if (config_path) |path|
+        (try Config.read(init.io, path)).listen
+    else
+        .{ .unix = try Socket.localServerPath(init.environ_map.get("XDG_RUNTIME_DIR"), true) };
     // Only the Unix endpoint authenticates the account. TCP stays a loopback development transport.
     if (endpoint == .tcp and endpoint.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
 
@@ -119,7 +122,7 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ca
     transferred = true;
     defer server.deinit();
     const terminal = server.terminal;
-    server.named_management = name != null;
+    server.named_management = config_path == null;
     switch (server.listener.endpoint) {
         .tcp => |address| try out.print("listening {f}\n", .{address}),
         .unix => |path| try out.print("listening unix:{s}\n", .{path.slice()}),

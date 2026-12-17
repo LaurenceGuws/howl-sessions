@@ -212,12 +212,6 @@ pub const SessionName = struct {
         return result;
     }
 
-    /// Gets a valid session name from a Unix directory entry.
-    pub fn fromSocket(value: []const u8) !SessionName {
-        if (!std.mem.endsWith(u8, value, session_suffix)) return error.InvalidSessionName;
-        return parse(value[0 .. value.len - session_suffix.len]);
-    }
-
     /// Returns the validated name.
     pub fn slice(self: *const SessionName) []const u8 {
         return self.bytes[0..self.len];
@@ -263,6 +257,14 @@ pub fn localSessionPath(runtime: ?[]const u8, value: []const u8) !Path {
     const directory = try SessionDirectory.open(runtime, false);
     defer directory.deinit();
     return directory.endpoint(name);
+}
+
+/// The default server socket is distinct from all named development sockets.
+pub fn localServerPath(runtime: ?[]const u8, create: bool) !Path {
+    const directory = try SessionDirectory.open(runtime, create);
+    defer directory.deinit();
+    var bytes: [107]u8 = undefined;
+    return Path.parse(std.fmt.bufPrint(&bytes, "{s}/.server.sock", .{directory.path.slice()}) catch return error.InvalidSocketPath);
 }
 
 /// Releases a socket descriptor.
@@ -337,6 +339,6 @@ test "private socket checks its parent, refuses collisions, and keeps replacemen
 test "local names cannot escape or alias their socket namespace" {
     for ([_][]const u8{ "", ".", "..", "../peer", "x/y", "_start", "x.sock", "x\n", "abcdefghijklmnopqrstuvwxyz0123456" }) |value|
         try std.testing.expectError(error.InvalidSessionName, SessionName.parse(value));
-    const name = try SessionName.fromSocket("Test-2_ok.sock");
+    const name = try SessionName.parse("Test-2_ok");
     try std.testing.expectEqualStrings("Test-2_ok", name.slice());
 }
