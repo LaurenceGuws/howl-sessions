@@ -43,7 +43,7 @@ pub const Path = struct {
 };
 
 /// Opens an owner-private directory without following its final component.
-pub fn openPrivateDirectory(parent: linux.fd_t, name: []const u8) !linux.fd_t {
+fn openPrivateDirectory(parent: linux.fd_t, name: []const u8) !linux.fd_t {
     const fd = try std.posix.openat(parent, name, .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
@@ -195,6 +195,76 @@ pub const Listener = struct {
     }
 };
 
+const session_subdir = "howl-sessions";
+const session_suffix = ".sock";
+
+/// A bounded pathname component. It never contains a separator.
+pub const SessionName = struct {
+    bytes: [32]u8 = undefined,
+    len: u8,
+
+    /// Accepts an alphanumeric first byte and then ASCII alphanumerics, hyphens or underscores.
+    pub fn parse(value: []const u8) !SessionName {
+        if (value.len == 0 or value.len > 32 or !std.ascii.isAlphanumeric(value[0])) return error.InvalidSessionName;
+        for (value) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidSessionName;
+        var result: SessionName = .{ .len = @intCast(value.len) };
+        @memcpy(result.bytes[0..value.len], value);
+        return result;
+    }
+
+    /// Gets a valid session name from a Unix directory entry.
+    pub fn fromSocket(value: []const u8) !SessionName {
+        if (!std.mem.endsWith(u8, value, session_suffix)) return error.InvalidSessionName;
+        return parse(value[0 .. value.len - session_suffix.len]);
+    }
+
+    /// Returns the validated name.
+    pub fn slice(self: *const SessionName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// An owner-private directory beneath the local OS runtime directory.
+pub const SessionDirectory = struct {
+    dir: std.Io.Dir,
+    path: Path,
+
+    /// Opens or creates the private named-session directory without following its final component.
+    pub fn open(runtime: ?[]const u8, create: bool) !SessionDirectory {
+        const root = try Path.parse(runtime orelse return error.RuntimeDirectoryRequired);
+        const parent = try openPrivateDirectory(linux.AT.FDCWD, root.slice());
+        defer close(parent);
+        if (create) {
+            switch (linux.errno(linux.mkdirat(parent, session_subdir, 0o700))) {
+                .SUCCESS, .EXIST => {},
+                else => return error.SessionDirectoryCreateFailed,
+            }
+        }
+        var bytes: [107]u8 = undefined;
+        const path = try Path.parse(std.fmt.bufPrint(&bytes, "{s}/{s}", .{ root.slice(), session_subdir }) catch return error.InvalidSocketPath);
+        return .{ .dir = .{ .handle = try openPrivateDirectory(parent, session_subdir) }, .path = path };
+    }
+
+    /// Releases the directory descriptor.
+    pub fn deinit(self: SessionDirectory) void {
+        close(self.dir.handle);
+    }
+
+    /// Resolves the name to a single private Unix endpoint.
+    pub fn endpoint(self: *const SessionDirectory, name: SessionName) !Path {
+        var bytes: [107]u8 = undefined;
+        return Path.parse(std.fmt.bufPrint(&bytes, "{s}/{s}{s}", .{ self.path.slice(), name.slice(), session_suffix }) catch return error.InvalidSocketPath);
+    }
+};
+
+/// Resolves a local session without creating its directory.
+pub fn localSessionPath(runtime: ?[]const u8, value: []const u8) !Path {
+    const name = try SessionName.parse(value);
+    const directory = try SessionDirectory.open(runtime, false);
+    defer directory.deinit();
+    return directory.endpoint(name);
+}
+
 /// Releases a socket descriptor.
 pub fn close(fd: linux.fd_t) void {
     const result = linux.close(fd);
@@ -262,4 +332,11 @@ test "private socket checks its parent, refuses collisions, and keeps replacemen
     }
     try std.testing.expectEqual(std.Io.File.Kind.file, (try private.statFile(io, "example.sock", .{})).kind);
     try std.testing.expectError(error.SocketPathOccupied, Listener.open(endpoint, 1));
+}
+
+test "local names cannot escape or alias their socket namespace" {
+    for ([_][]const u8{ "", ".", "..", "../peer", "x/y", "_start", "x.sock", "x\n", "abcdefghijklmnopqrstuvwxyz0123456" }) |value|
+        try std.testing.expectError(error.InvalidSessionName, SessionName.parse(value));
+    const name = try SessionName.fromSocket("Test-2_ok.sock");
+    try std.testing.expectEqualStrings("Test-2_ok", name.slice());
 }

@@ -3,8 +3,6 @@ const std = @import("std");
 const linux = std.os.linux;
 /// Stream endpoints accepted by the client.
 pub const Socket = @import("Socket.zig");
-/// Local named-session directory and validated names.
-pub const Named = @import("Named.zig");
 /// Message types used by hosts that implement duplex display and input.
 pub const Wire = @import("Wire.zig");
 

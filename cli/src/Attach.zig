@@ -2,7 +2,6 @@
 const std = @import("std");
 const Client = @import("session_client");
 const Drive = @import("Drive.zig");
-const Local = @import("Local.zig");
 const Hopward = @import("hopward");
 const RouteConfig = @import("RouteConfig.zig");
 const Socket = Client.Socket;
@@ -40,7 +39,7 @@ pub fn attach(init: std.process.Init, address: Address, input: ?[]const u8, resi
             return runEndpoint(init, .{ .tcp = ip }, action, watch, drive, out);
         },
         .unix => |path| return runEndpoint(init, .{ .unix = try Socket.Path.parse(path) }, action, watch, drive, out),
-        .local => |name| return runEndpoint(init, .{ .unix = try Local.path(init, name) }, action, watch, drive, out),
+        .local => |name| return runEndpoint(init, .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), name) }, action, watch, drive, out),
     }
 }
 

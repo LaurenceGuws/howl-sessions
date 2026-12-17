@@ -3,7 +3,8 @@ const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
 const Attach = @import("Attach.zig");
-const Local = @import("Local.zig");
+const Client = @import("session_client");
+const Socket = Client.Socket;
 
 const Action = enum { attach, attach_route, attach_socket, attach_session, list, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
@@ -195,9 +196,9 @@ pub fn main(init: std.process.Init) !u8 {
                 },
                 .list, .stop => {
                     const outcome = if (call.action == .list)
-                        Local.list(init, writer)
+                        listSessions(init, writer)
                     else
-                        Local.stop(init, call.argument(0).?.text, writer);
+                        stopSession(init, call.argument(0).?.text, writer);
                     outcome catch |err| {
                         try reportError(init, @tagName(call.action), switch (err) {
                             error.InvalidSessionName => "invalid local session name",
@@ -228,6 +229,45 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try writer.flush();
     return 0;
+}
+
+/// Lists bounded socket candidates in name order, probing without attaching.
+fn listSessions(init: std.process.Init, out: *std.Io.Writer) !void {
+    const directory = Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), false) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer directory.deinit();
+    var names: [64]Socket.SessionName = undefined;
+    var count: usize = 0;
+    var entries = directory.dir.iterate();
+    var scanned: usize = 0;
+    while (try entries.next(init.io)) |entry| {
+        scanned += 1;
+        if (scanned > 256) return error.SessionDirectoryLimit;
+        if (entry.kind != .unix_domain_socket) continue;
+        const name = Socket.SessionName.fromSocket(entry.name) catch continue;
+        if (count == names.len) return error.SessionDirectoryLimit;
+        names[count] = name;
+        count += 1;
+    }
+    std.mem.sortUnstable(Socket.SessionName, names[0..count], {}, less);
+    for (names[0..count]) |name| {
+        const socket = try directory.endpoint(name);
+        const running = if (Client.manage(socket, false, try Socket.Deadline.start(80))) |_| true else |_| false;
+        try out.print("{s}\t{s}\n", .{ name.slice(), if (running) "running" else "unavailable" });
+    }
+}
+
+/// Requests and acknowledges shutdown without cancelling another attachment.
+fn stopSession(init: std.process.Init, value: []const u8, out: *std.Io.Writer) !void {
+    const path = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value);
+    try Client.manage(path, true, try Socket.Deadline.start(3000));
+    try out.print("{s}: stop accepted\n", .{value});
+}
+
+fn less(_: void, a: Socket.SessionName, b: Socket.SessionName) bool {
+    return std.mem.lessThan(u8, a.slice(), b.slice());
 }
 
 fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {
