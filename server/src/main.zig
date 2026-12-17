@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const Server = @import("Server.zig");
 const Config = @import("Config.zig");
 const Socket = @import("Socket.zig");
+const Wire = @import("Wire.zig");
 const G = cli.Grammar(enum { serve });
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 const root: G.Command = .{
@@ -16,7 +17,8 @@ const root: G.Command = .{
     .help_standalone = true,
     .options = &.{
         .{ .name = "config", .kind = .text, .description = "Startup Lua config path" },
-        .{ .name = "name", .kind = .text, .description = "Private local terminal name" },
+        .{ .name = "name", .kind = .text, .description = "Private local session name" },
+        .{ .name = "label", .kind = .text, .description = "Shared tab caption for the initial terminal" },
     },
     .examples = &.{ "howl-session-server --name work -- /usr/bin/bash", "howl-session-server --config server.lua -- /usr/bin/bash" },
 };
@@ -41,6 +43,7 @@ pub fn main(init: std.process.Init) !u8 {
             init,
             if (call.option("config")) |value| value.text else null,
             if (call.option("name")) |value| value.text else null,
+            if (call.option("label")) |value| value.text else "",
             call.forwarded,
             &out.interface,
         ) catch |err| {
@@ -48,6 +51,7 @@ pub fn main(init: std.process.Init) !u8 {
             var stderr = std.Io.File.stderr().writer(init.io, &buf);
             const message = switch (err) {
                 error.ExactEndpointSelectionRequired => "choose exactly one of --name or --config",
+                error.InvalidCaption => "label must be printable UTF-8 up to 96 bytes",
                 error.InvalidSessionName => "use a 1–32 character local name (letters, digits, hyphens or underscores)",
                 error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
                 error.AbsoluteProgramRequired => "provide an absolute program path after --",
@@ -60,7 +64,7 @@ pub fn main(init: std.process.Init) !u8 {
             try stderr.interface.print("howl-session-server: {s}\n", .{message});
             try stderr.interface.flush();
             return switch (err) {
-                error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath, error.InvalidSessionName, error.ExactEndpointSelectionRequired => 2,
+                error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath, error.InvalidSessionName, error.ExactEndpointSelectionRequired, error.InvalidCaption => 2,
                 else => 1,
             };
         },
@@ -86,9 +90,10 @@ test {
 }
 
 /// Runs one explicit config or local name and argv, returning the child's shell exit status.
-fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
+fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, caption: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
     if ((config_path == null) == (name == null)) return error.ExactEndpointSelectionRequired;
+    const label = try Wire.Inventory.Caption.parse(caption);
     const session_name = try Socket.SessionName.parse(name orelse "default");
     const endpoint: Socket.Endpoint = if (name != null) named: {
         const directory = try Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), true);
@@ -110,7 +115,7 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ar
         .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
         .rows = 24,
         .cols = 80,
-    });
+    }, label);
     transferred = true;
     defer server.deinit();
     const terminal = server.terminal;

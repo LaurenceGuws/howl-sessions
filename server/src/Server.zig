@@ -14,6 +14,7 @@ const Hello = struct {
     deadline: Socket.Deadline,
     bytes: [Wire.attach.len]u8 = undefined,
     received: usize = 0,
+    reply: ?[]u8 = null,
 };
 const DriveRead = enum { tag, seen, input_header, input_body };
 const Phase = enum { snapshot, request_header, request_body, result, watch_ack, watch_idle };
@@ -45,8 +46,8 @@ comptime {
     std.debug.assert(Wire.max_input_bytes <= Terminal.max_input_bytes);
 }
 
-const max_sessions = 16;
-const max_terminals_per_session = 16;
+const max_sessions = Wire.Inventory.max_sessions;
+const max_terminals_per_session = Wire.Inventory.max_terminals;
 const TerminalId = enum(u64) { _ };
 
 const Session = struct {
@@ -56,6 +57,7 @@ const Session = struct {
     const Entry = struct {
         id: TerminalId,
         terminal: *Terminal,
+        label: Wire.Inventory.Caption = .{},
 
         fn deinit(self: Entry, allocator: std.mem.Allocator) void {
             self.terminal.deinit();
@@ -125,6 +127,33 @@ const Sessions = struct {
         return true;
     }
 
+    fn inventoryFrame(self: *const Sessions, allocator: std.mem.Allocator) ![]u8 {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        try bytes.resize(allocator, @sizeOf(Wire.Inventory.ReplyHeader));
+        try bytes.append(allocator, @intCast(self.items.items.len));
+        for (self.items.items) |*session| {
+            const name = session.name.slice();
+            try bytes.append(allocator, @intCast(name.len));
+            try bytes.appendSlice(allocator, name);
+            try bytes.append(allocator, @intCast(session.terminals.items.len));
+            for (session.terminals.items) |*entry| {
+                var id: [8]u8 = undefined;
+                std.mem.writeInt(u64, &id, @backingInt(entry.id), .big);
+                try bytes.appendSlice(allocator, &id);
+                var buffer: [Wire.Inventory.max_caption]u8 = undefined;
+                const caption = if (entry.label.len != 0)
+                    entry.label.slice()
+                else
+                    Wire.Inventory.vtCaption(entry.terminal.observation().title() orelse "", &buffer);
+                try bytes.append(allocator, @intCast(caption.len));
+                try bytes.appendSlice(allocator, caption);
+            }
+        }
+        bytes.items[0..@sizeOf(Wire.Inventory.ReplyHeader)].* = Wire.Inventory.header(bytes.items.len - @sizeOf(Wire.Inventory.ReplyHeader));
+        return bytes.toOwnedSlice(allocator);
+    }
+
     fn deinit(self: *Sessions, allocator: std.mem.Allocator) void {
         for (self.items.items) |*session| session.deinit(allocator);
         self.items.deinit(allocator);
@@ -145,7 +174,7 @@ named_management: bool = false,
 fn initTest(allocator: std.mem.Allocator, address: Socket.Endpoint, options: Terminal.StartOptions) !Server {
     var listener = try openListener(address);
     errdefer listener.deinit();
-    return ownListener(allocator, listener, try Socket.SessionName.parse("test"), options);
+    return ownListener(allocator, listener, try Socket.SessionName.parse("test"), options, .{});
 }
 
 /// Reserves the endpoint before launching a child.
@@ -154,11 +183,12 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
 }
 
 /// On success, owns the listener and the bootstrap session's terminal.
-pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions) !Server {
+pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Wire.Inventory.Caption) !Server {
     var sessions: Sessions = .{};
     errdefer sessions.deinit(allocator);
     try sessions.create(allocator, session_name);
     const terminal = (try sessions.startTerminal(allocator, session_name, options)).terminal;
+    sessions.items.items[0].terminals.items[0].label = label;
     const wake = try Terminal.ChildWake.open(terminal);
     return .{ .allocator = allocator, .sessions = sessions, .terminal = terminal, .wake = wake, .listener = listener };
 }
@@ -166,7 +196,7 @@ pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, sess
 /// Releases attachment, listener and wake owners before the session tree.
 pub fn deinit(self: *Server) void {
     self.detach();
-    for (&self.hellos) |*slot| closeHello(slot);
+    for (&self.hellos) |*slot| self.closeHello(slot);
     self.listener.deinit();
     self.wake.deinit();
     self.sessions.deinit(self.allocator);
@@ -208,11 +238,11 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         const hello = slot.* orelse continue;
         const limit = try hello.deadline.remaining();
         if (limit == 0) {
-            closeHello(slot);
+            self.closeHello(slot);
             continue;
         }
         wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
-        observed.* = .{ .fd = hello.fd, .events = linux.POLL.IN };
+        observed.* = .{ .fd = hello.fd, .events = if (hello.reply == null) linux.POLL.IN else linux.POLL.OUT };
     }
     if (self.peer) |peer| {
         const frame_writable = peer.phase == .snapshot or peer.phase == .result;
@@ -274,19 +304,18 @@ fn accept(self: *Server) !void {
         Socket.close(fd);
         return;
     }
-    if (self.peer == null or self.named_management) {
-        for (&self.hellos) |*slot| {
-            if (slot.* != null) continue;
-            slot.* = .{ .fd = fd, .deadline = try Socket.Deadline.start(turn_ms) };
-            return;
-        }
+    for (&self.hellos) |*slot| {
+        if (slot.* != null) continue;
+        slot.* = .{ .fd = fd, .deadline = try Socket.Deadline.start(turn_ms) };
+        return;
     }
     Socket.close(fd);
 }
 
-fn closeHello(slot: *?Hello) void {
+fn closeHello(self: *Server, slot: *?Hello) void {
     const hello = slot.* orelse return;
     slot.* = null;
+    if (hello.reply) |bytes| self.allocator.free(bytes);
     Socket.close(hello.fd);
 }
 
@@ -295,7 +324,21 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0 or
         try hello.deadline.remaining() == 0)
     {
-        closeHello(slot);
+        self.closeHello(slot);
+        return false;
+    }
+    if (hello.reply) |reply| {
+        if (ready & linux.POLL.OUT == 0) return false;
+        const bytes = reply[hello.received..];
+        const count = linux.sendto(hello.fd, bytes.ptr, @min(bytes.len, 4096), linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(count)) {
+            .AGAIN, .INTR => return false,
+            .SUCCESS => {
+                hello.received += count;
+                if (count == 0 or hello.received == reply.len) self.closeHello(slot);
+            },
+            else => self.closeHello(slot),
+        }
         return false;
     }
     if (ready & linux.POLL.IN == 0) return false;
@@ -305,11 +348,11 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return false,
         .SUCCESS => if (count == 0) {
-            closeHello(slot);
+            self.closeHello(slot);
             return false;
         },
         else => {
-            closeHello(slot);
+            self.closeHello(slot);
             return false;
         },
     }
@@ -318,35 +361,46 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     const attach = std.mem.startsWith(u8, &Wire.attach, prefix);
     const watch = std.mem.startsWith(u8, &Wire.watch, prefix);
     const drive = std.mem.startsWith(u8, &Wire.drive, prefix);
+    const inventory = std.mem.startsWith(u8, &Wire.Inventory.request, prefix);
     const manage = self.named_management and self.listener.endpoint == .unix;
     const status = manage and std.mem.startsWith(u8, &Wire.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Wire.manage_stop, prefix);
-    if (!attach and !watch and !drive and !status and !stop) {
-        closeHello(slot);
+    if (!attach and !watch and !drive and !status and !stop and !inventory) {
+        self.closeHello(slot);
         return false;
     }
     if (hello.received != hello.bytes.len) return false;
 
+    if (inventory) {
+        hello.reply = self.sessions.inventoryFrame(self.allocator) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        hello.received = 0;
+        return false;
+    }
     if (status or stop) {
         // A management connection never claims the PTY peer. A four-byte
         // receipt fits on this fresh stream; never wait on a management peer.
         const written = linux.sendto(hello.fd, &Wire.manage_ack, Wire.manage_ack.len, linux.MSG.NOSIGNAL, null, 0);
-        closeHello(slot);
+        self.closeHello(slot);
         return stop and written == Wire.manage_ack.len;
     }
     if (self.peer != null) {
-        closeHello(slot);
+        self.closeHello(slot);
         return false;
     }
     const attachment = std.math.add(u64, self.last_attachment, 1) catch {
-        closeHello(slot);
+        self.closeHello(slot);
         return false;
     };
     std.debug.assert(self.peer == null);
     self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = watch or drive, .drive = drive };
     self.last_attachment = attachment;
     slot.* = null; // The active peer now owns this descriptor.
-    for (&self.hellos) |*other| closeHello(other);
+    for (&self.hellos) |*other| {
+        if (other.*) |pending| if (pending.reply == null) self.closeHello(other);
+    }
     try self.queueSnapshot(&self.peer.?);
     return false;
 }
@@ -686,6 +740,13 @@ test "terminal positions compact without moving or reusing identities" {
 
     const independent = try sessions.startTerminal(allocator, lab, command);
     try std.testing.expectEqual(@as(u64, 11), @backingInt(independent.id));
+    current.terminals.items[0].label = try Wire.Inventory.Caption.parse("Build");
+    const inventory = try sessions.inventoryFrame(allocator);
+    defer allocator.free(inventory);
+    var output: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&output);
+    try Wire.Inventory.write(inventory[@sizeOf(Wire.Inventory.ReplyHeader)..], &writer);
+    try std.testing.expectEqualStrings("work\n  10\t1 · Build\nlab\n  11\tterm1\n", writer.buffered());
     try std.testing.expect(current.find(independent.id) == null);
     try std.testing.expect(sessions.remove(allocator, work.slice()));
     const other = &sessions.items.items[sessions.find(lab.slice()).?];
@@ -847,6 +908,8 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     }
     const contender = try Socket.connect(server.listener.endpoint);
     defer Socket.close(contender);
+    try stepTest(&server);
+    try sendTest(contender, &Wire.attach);
     try stepTest(&server);
     try expectClosedTest(contender);
     try std.testing.expectEqual(first.attachment, server.peer.?.attachment);

@@ -136,6 +136,17 @@ pub fn manage(path: Socket.Path, stop: bool, deadline: Socket.Deadline) !void {
         return if (stop) error.StopOutcomeUnknown else error.InvalidManagementReply;
 }
 
+/// Reads one server inventory without creating a terminal attachment.
+pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, out: *std.Io.Writer) !void {
+    try writeAll(fd, deadline, &Wire.Inventory.request);
+    var header: Wire.Inventory.ReplyHeader = undefined;
+    try readAll(fd, deadline, &header);
+    const body = try allocator.alloc(u8, try Wire.Inventory.decodeLength(&header));
+    defer allocator.free(body);
+    try readAll(fd, deadline, body);
+    try Wire.Inventory.write(body, out);
+}
+
 fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {
     const header = try Wire.Header.decode(bytes);
     const body = try allocator.alloc(u8, header.length);

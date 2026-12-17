@@ -13,7 +13,7 @@ pub const Address = union(enum) {
 };
 
 /// Choose a single one-shot action, a read-only watch, or duplex drive.
-pub const Mode = union(enum) { once: Client.Action, watch, drive };
+pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory };
 
 /// Connects once and owns the transport until the chosen attach mode returns.
 pub fn attach(init: std.process.Init, address: Address, mode: Mode, out: *std.Io.Writer) !void {
@@ -40,6 +40,7 @@ fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline,
     const allocator = init.gpa;
     switch (mode) {
         .drive => return Drive.run(init, fd, deadline),
+        .inventory => return Client.writeInventory(allocator, fd, deadline, out),
         .watch => {
             var stream = try Client.Watch.open(fd, deadline);
             while (try stream.next(allocator)) |snapshot| {

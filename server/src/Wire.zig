@@ -325,3 +325,153 @@ pub fn writeRows(header: Header, body: []const u8, out: *std.Io.Writer) !void {
         try out.writeByte('\n');
     }
 }
+
+/// Bounded one-shot server inventory, separate from terminal attachments.
+pub const Inventory = struct {
+    /// One-shot inventory request tag.
+    pub const request = [4]u8{ 'H', 'S', 6, 12 };
+    const reply = [4]u8{ 'H', 'S', 6, 13 };
+    /// Reply tag and big-endian payload length.
+    pub const ReplyHeader = [8]u8;
+    /// Maximum session rows inside a single server inventory.
+    pub const max_sessions = 16;
+    /// Maximum terminal rows within one session.
+    pub const max_terminals = 16;
+    const max_name = 32;
+    /// Byte budget for each plain-text caption.
+    pub const max_caption = 96;
+    const max_inventory_body = 1 + max_sessions * (2 + max_name + max_terminals * (9 + max_caption));
+
+    /// A shared manual chip caption, empty when the VT supplies the title.
+    pub const Caption = struct {
+        bytes: [max_caption]u8 = undefined,
+        len: u8 = 0,
+
+        /// Rejects overflowing, malformed, and non-display text.
+        pub fn parse(text: []const u8) !Caption {
+            if (!validCaption(text)) return error.InvalidCaption;
+            var value: Caption = .{ .len = @intCast(text.len) };
+            @memcpy(value.bytes[0..text.len], text);
+            return value;
+        }
+
+        /// Bounded text owned by this record.
+        pub fn slice(self: *const Caption) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    fn validCaption(text: []const u8) bool {
+        if (text.len > max_caption) return false;
+        const view = std.unicode.Utf8View.init(text) catch return false;
+        var points = view.iterator();
+        while (points.nextCodepoint()) |point| if (!safeScalar(point)) return false;
+        return true;
+    }
+
+    /// Copies a VT title as bounded display text without a second retained title.
+    pub fn vtCaption(title: []const u8, buffer: *[max_caption]u8) []const u8 {
+        const view = std.unicode.Utf8View.init(title) catch return "";
+        var points = view.iterator();
+        var count: usize = 0;
+        while (points.nextCodepointSlice()) |part| {
+            if (!safeScalar(std.unicode.utf8Decode(part) catch break)) continue;
+            if (part.len > buffer.len - count) break;
+            @memcpy(buffer[count..][0..part.len], part);
+            count += part.len;
+        }
+        return buffer[0..count];
+    }
+
+    /// The byte count covers the entire bounded metadata payload.
+    pub fn header(length: usize) ReplyHeader {
+        std.debug.assert(length > 0 and length <= max_inventory_body);
+        var bytes: ReplyHeader = undefined;
+        bytes[0..4].* = reply;
+        std.mem.writeInt(u32, bytes[4..8], @intCast(length), .big);
+        return bytes;
+    }
+
+    /// Rejects unexpected types and unbounded sizes before allocation.
+    pub fn decodeLength(bytes: *const ReplyHeader) !usize {
+        if (!std.mem.eql(u8, bytes[0..4], &reply)) return error.InvalidInventory;
+        const length = std.mem.readInt(u32, bytes[4..8], .big);
+        if (length == 0 or length > max_inventory_body) return error.InvalidInventory;
+        return length;
+    }
+
+    /// Validates the entire payload before making any of it visible.
+    pub fn write(body: []const u8, out: *std.Io.Writer) !void {
+        try walk(body, null);
+        try walk(body, out);
+    }
+
+    fn take(body: *[]const u8, count: usize) ![]const u8 {
+        if (count > body.len) return error.InvalidInventory;
+        const bytes = body.*[0..count];
+        body.* = body.*[count..];
+        return bytes;
+    }
+
+    fn walk(bytes: []const u8, out: ?*std.Io.Writer) !void {
+        var remaining = bytes;
+        const count = (try take(&remaining, 1))[0];
+        if (count > max_sessions) return error.InvalidInventory;
+        var ids: [max_sessions * max_terminals]u64 = undefined;
+        var used: usize = 0;
+        var names: [max_sessions][]const u8 = undefined;
+        for (0..count) |session_index| {
+            const name_len = (try take(&remaining, 1))[0];
+            if (name_len == 0 or name_len > max_name) return error.InvalidInventory;
+            const name = try take(&remaining, name_len);
+            for (name) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidInventory;
+            }
+            if (out == null) {
+                for (names[0..session_index]) |prior| {
+                    if (std.mem.eql(u8, prior, name)) return error.InvalidInventory;
+                }
+                names[session_index] = name;
+            }
+            const terminals = (try take(&remaining, 1))[0];
+            if (terminals > max_terminals) return error.InvalidInventory;
+            if (out) |writer| try writer.print("{s}\n", .{name});
+            for (0..terminals) |index| {
+                const id = std.mem.readInt(u64, (try take(&remaining, 8))[0..8], .big);
+                if (id == 0) return error.InvalidInventory;
+                if (out == null) {
+                    if (std.mem.indexOfScalar(u64, ids[0..used], id) != null) return error.InvalidInventory;
+                    ids[used] = id;
+                    used += 1;
+                }
+                const caption_len = (try take(&remaining, 1))[0];
+                const caption = try take(&remaining, caption_len);
+                if (!validCaption(caption)) return error.InvalidInventory;
+                if (out) |writer| {
+                    if (caption.len == 0)
+                        try writer.print("  {d}\tterm{d}\n", .{ id, index + 1 })
+                    else
+                        try writer.print("  {d}\t{d} · {s}\n", .{ id, index + 1, caption });
+                }
+            }
+        }
+        if (remaining.len != 0) return error.InvalidInventory;
+    }
+};
+
+test "inventory rejects truncated and unsafe metadata before writing anything" {
+    var buf: [128]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const missing_caption = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 2, 'x' };
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&missing_caption, &out));
+    try std.testing.expectEqual(@as(usize, 0), out.end);
+    const unsafe = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 1, 27 };
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&unsafe, &out));
+    try std.testing.expectEqual(@as(usize, 0), out.end);
+    const duplicate = [_]u8{ 1, 1, 's', 2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0 };
+    try std.testing.expectError(error.InvalidInventory, Inventory.write(&duplicate, &out));
+    try std.testing.expectEqual(@as(usize, 0), out.end);
+    const plain = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 0 };
+    try Inventory.write(&plain, &out);
+    try std.testing.expectEqualStrings("s\n  9\tterm1\n", out.buffered());
+}

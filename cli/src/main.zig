@@ -24,6 +24,10 @@ const attach_relations: []const cli.Relation = &.{
     .{ .kind = .requires, .option = "remote", .other = "config" },
     .{ .kind = .requires, .option = "config", .other = "remote" },
     .{ .kind = .requires, .option = "ssh-config", .other = "remote" },
+    .{ .kind = .conflicts, .option = "inventory", .other = "watch" },
+    .{ .kind = .conflicts, .option = "inventory", .other = "drive" },
+    .{ .kind = .conflicts, .option = "inventory", .other = "resize" },
+    .{ .kind = .conflicts, .option = "inventory", .other = "input" },
 };
 
 const name_argument: cli.Argument = .{ .name = "NAME", .description = "Local session name" };
@@ -42,6 +46,7 @@ const host_commands = [_]G.Command{ .{
         .{ .name = "port", .kind = .unsigned, .description = "Interpret TARGET as a numeric IPv4 address with this TCP port" },
         .{ .name = "input", .kind = .text, .value_syntax = .literal, .description = "Queue one literal input chunk; no newline is added" },
         .{ .name = "resize", .kind = .text, .value_name = "ROWSxCOLS", .description = "Resize the current terminal (rows first)" },
+        .{ .name = "inventory", .description = "List sessions and terminal captions on the selected server without attaching" },
         .{ .name = "watch", .description = "Stay attached for read-only updates" },
         .{ .name = "drive", .description = "Stay attached and forward standard input" },
     },
@@ -178,7 +183,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn attachFromCli(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
-    const mode: Attach.Mode = if (call.option("resize")) |value| blk: {
+    const mode: Attach.Mode = if (call.option("inventory") != null) .inventory else if (call.option("resize")) |value| blk: {
         const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
         const rows = std.fmt.parseUnsigned(u16, value.text[0..x], 10) catch return error.InvalidTerminalSize;
         const cols = std.fmt.parseUnsigned(u16, value.text[x + 1 ..], 10) catch return error.InvalidTerminalSize;

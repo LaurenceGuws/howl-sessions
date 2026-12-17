@@ -83,8 +83,8 @@ pid=
 pid=
 export XDG_RUNTIME_DIR="/proc/$BASHPID/fd/$dir_fd/private"
 [[ -z $("$cli" list) ]]
-terminal_program='printf "%s pid=%s ready\n" "$1" "$BASHPID"; while IFS= read -r line; do if [[ $line == finish ]]; then exit 9; fi; printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line"; done'
-timeout -k 3 30 "$server" --name alpha -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ alpha >"$fixture_dir/alpha.log" 2>&1 &
+terminal_program='/usr/bin/stty -echo; printf "\033]2;%s title\007%s pid=%s ready\n" "$1" "$1" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) exit 9;; title-only) printf "\033]2;%s updated\007" "$1";; *) printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line";; esac; done'
+timeout -k 3 30 "$server" --name alpha --label Build -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ alpha >"$fixture_dir/alpha.log" 2>&1 &
 alpha=$!
 timeout -k 3 30 "$server" --name beta -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ beta >"$fixture_dir/beta.log" 2>&1 &
 beta=$!
@@ -121,6 +121,24 @@ alpha_identity=$(grep -Eo 'alpha pid=[0-9]+' "$fixture_dir/drive.log" | head -1)
 printf '%s\n' first >&"$drive_input"
 wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
 [[ $("$cli" list) == $'alpha\trunning\nbeta\trunning' ]]
+# Inventory uses a separate connection while drive owns the terminal.
+[[ $("$cli" attach alpha --inventory) == $'alpha\n  1\t1 · Build' ]]
+[[ $("$cli" attach alpha --inventory) == $'alpha\n  1\t1 · Build' ]]
+
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" attach beta --inventory)
+    if [[ $output == $'beta\n  1\t1 · beta title' ]]; then break; fi
+    sleep .025
+done
+[[ $output == $'beta\n  1\t1 · beta title' ]]
+"$cli" attach beta --input $'title-only\n' >/dev/null
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" attach beta --inventory)
+    if [[ $output == $'beta\n  1\t1 · beta updated' ]]; then break; fi
+    sleep .025
+done
+[[ $output == $'beta\n  1\t1 · beta updated' ]]
+
 
 kill -TERM "$driver"
 status=0
@@ -147,4 +165,4 @@ wait "$beta" || status=$?
 beta=
 [[ $status == 9 && -z $("$cli" list) ]]
 exec {drive_input}>&-
-echo 'named lifecycle: two children, detach/reattach same PID, stop with a watcher, surviving peer exits 9'
+echo 'named lifecycle and inventory: same child on reattach, shared label, VT title-only change, peer survives stop'

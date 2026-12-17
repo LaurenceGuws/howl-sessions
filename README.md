@@ -168,9 +168,8 @@ terminal** and keeps the existing wire path attached to that terminal.
 With --name work that means the work session with one terminal (ID 1).
 A configured listener bootstraps the default session. The named-socket CLI
 below is still the development
-entrypoint, not a wire-level session directory. Server-wide inventory,
-multi-terminal polling, and selecting a session and terminal over the
-wire are later steps. This does not add new client config keys.
+entrypoint. Inventory can report the hierarchy, but multi-terminal service
+and selecting a terminal over the wire are later steps. This does not add new client config keys.
 
 ## Local named terminals
 
@@ -200,6 +199,18 @@ does not background the foreground server for you, survive a server
 restart, or expose the named management requests on TCP. For remote work,
 use an operator-created private StreamLocal route when account isolation
 matters; Hopward's TCP connection only carries the existing wire.
+
+## Read the server inventory
+
+    howl-session attach work --inventory
+
+This reads the selected server without taking a terminal attachment. Each
+session lists its terminals in order, with stable IDs and a display caption.
+A server started with --label uses that shared caption for its initial tab;
+otherwise the existing VT title is read. An empty title renders as termN.
+The inventory is a snapshot, not a subscription or a rename API. The
+foreground server still boots one terminal even though the response
+represents the complete session and terminal hierarchy.
 
 ## Source and build owners
 
