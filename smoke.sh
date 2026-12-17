@@ -435,3 +435,75 @@ status=0
 output=$("$cli" new 2>&1) || status=$?
 [[ $status == 2 ]]
 echo 'terminal CRUD: scoped reads and writes, rename/clear visible, isolated removal and retired top-level new'
+
+
+# Use a real, disposable controlling PTY rather than touching Home's desktop.
+timeout -k 3 30 "$server" -- /usr/bin/bash --noprofile --norc -c \
+    '/usr/bin/stty raw -echo; printf "tty-ready\r\n"; while IFS= read -r -N 1 key; do case "$key" in X) exit 23;; *) printf "byte:%s\r\n" "$key";; esac; done' >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+python3 - "$cli" <<'PYTHON'
+import os, pty, select, signal, sys, termios, time
+
+def exercise(action, extra=(), expected=0):
+    read_gate, write_gate = os.pipe()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.close(write_gate)
+        os.read(read_gate, 1)
+        os.close(read_gate)
+        os.execv(sys.argv[1], [sys.argv[1], "attach", "--drive", *extra])
+    os.close(read_gate)
+    waited = False
+    try:
+        original = termios.tcgetattr(fd)
+        os.write(write_gate, b"x")
+        deadline = time.monotonic() + 5
+        output = bytearray()
+
+        def expect(needle):
+            nonlocal output
+            while needle not in output:
+                ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+                assert ready, (needle, bytes(output))
+                output.extend(os.read(fd, 65536))
+            output.clear()
+
+        if action != "reject":
+            expect(b"tty-ready")
+            assert not termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)
+            if action == "detach":
+                os.write(fd, b"A")
+                expect(b"byte:A")
+                os.write(fd, b"\x1d")
+                os.write(fd, b"d")
+            elif action == "signal":
+                os.kill(pid, signal.SIGTERM)
+            elif action == "child-exit":
+                os.write(fd, b"X")
+        while time.monotonic() < deadline:
+            child, status = os.waitpid(pid, os.WNOHANG)
+            if child:
+                waited = True
+                assert os.waitstatus_to_exitcode(status) == expected, (action, status)
+                break
+            time.sleep(0.01)
+        assert waited, action
+        assert termios.tcgetattr(fd) == original, action
+    finally:
+        if not waited:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        os.close(write_gate)
+        os.close(fd)
+
+exercise("detach")
+exercise("signal", expected=1)
+exercise("reject", ("--terminal", "999"), expected=1)
+exercise("child-exit")
+PYTHON
+status=0
+wait "$alpha" || status=$?
+alpha=
+[[ $status == 23 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+echo 'controlling PTY: byte without Enter, safe detach, restore after signal/refusal/child exit'

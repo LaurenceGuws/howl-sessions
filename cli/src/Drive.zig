@@ -1,4 +1,4 @@
-//! One line-oriented foreground client. Socket, stdin and display have
+//! Foreground terminal client. Socket, stdin and display have
 //! separate readiness; display consumption only governs the snapshot credit.
 const std = @import("std");
 const linux = std.os.linux;
@@ -10,7 +10,118 @@ const turn_ms = 3000;
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
 const Send = enum { idle, input, seen };
 
+const Tty = struct {
+    saved: linux.termios,
+    signal_fd: linux.fd_t,
+    previous_mask: linux.sigset_t,
+
+    fn open(fd: linux.fd_t) !?Tty {
+        var saved: linux.termios = undefined;
+        switch (linux.errno(linux.tcgetattr(fd, &saved))) {
+            .NOTTY => return null,
+            .SUCCESS => {},
+            else => return error.TtyReadFailed,
+        }
+        var group: linux.pid_t = undefined;
+        if (linux.errno(linux.tcgetpgrp(fd, &group)) != .SUCCESS or group <= 0 or linux.getpgid(0) != @as(usize, @intCast(group)))
+            return error.TtyNotForeground;
+
+        var mask = linux.sigemptyset();
+        for ([_]linux.SIG{ .INT, .TERM, .HUP, .QUIT, .PIPE, .TSTP, .TTOU, .TTIN }) |signal| linux.sigaddset(&mask, signal);
+        var previous_mask: linux.sigset_t = undefined;
+        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &previous_mask)) != .SUCCESS)
+            return error.TtySignalFailed;
+        errdefer restoreMask(&previous_mask);
+        const opened = linux.signalfd(-1, &mask, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
+        if (linux.errno(opened) != .SUCCESS) return error.TtySignalFailed;
+        const signal_fd: linux.fd_t = @intCast(opened);
+        errdefer Socket.close(signal_fd);
+
+        var raw = saved;
+        raw.iflag.IGNBRK = false;
+        raw.iflag.BRKINT = false;
+        raw.iflag.PARMRK = false;
+        raw.iflag.ISTRIP = false;
+        raw.iflag.INLCR = false;
+        raw.iflag.IGNCR = false;
+        raw.iflag.ICRNL = false;
+        raw.iflag.IXON = false;
+        raw.iflag.IXOFF = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.ECHONL = false;
+        raw.lflag.ICANON = false;
+        raw.lflag.ISIG = false;
+        raw.lflag.IEXTEN = false;
+        raw.cflag.CSIZE = .CS8;
+        raw.cflag.PARENB = false;
+        raw.cc[@backingInt(linux.V.MIN)] = 1;
+        raw.cc[@backingInt(linux.V.TIME)] = 0;
+        // Snapshot output is still newline-delimited, so leave output flags alone.
+        try set(fd, &raw);
+        return .{ .saved = saved, .signal_fd = signal_fd, .previous_mask = previous_mask };
+    }
+
+    fn restore(self: *const Tty, fd: linux.fd_t) !void {
+        defer restoreMask(&self.previous_mask);
+        defer Socket.close(self.signal_fd);
+        try set(fd, &self.saved);
+    }
+
+    fn set(fd: linux.fd_t, attributes: *const linux.termios) !void {
+        while (true) switch (linux.errno(linux.tcsetattr(fd, .NOW, attributes))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.TtyModeFailed,
+        };
+    }
+
+    fn restoreMask(mask: *const linux.sigset_t) void {
+        const result = linux.sigprocmask(linux.SIG.SETMASK, mask, null);
+        std.debug.assert(linux.errno(result) == .SUCCESS);
+    }
+};
+
+const Escape = struct {
+    pending: bool = false,
+    const prefix = 0x1d;
+
+    fn filter(self: *Escape, bytes: []const u8, out: []u8) struct { len: usize, detach: bool } {
+        var n: usize = 0;
+        for (bytes) |byte| {
+            if (self.pending) {
+                self.pending = false;
+                if (byte == 'd') return .{ .len = n, .detach = true };
+                if (byte != prefix) {
+                    out[n] = prefix;
+                    n += 1;
+                }
+            } else if (byte == prefix) {
+                self.pending = true;
+                continue;
+            }
+            out[n] = byte;
+            n += 1;
+        }
+        return .{ .len = n, .detach = false };
+    }
+};
+
+test "interactive escape spans reads and can send a literal prefix" {
+    var escape: Escape = .{};
+    var out: [16]u8 = undefined;
+    const first = escape.filter("a\x1d", &out);
+    try std.testing.expectEqualStrings("a", out[0..first.len]);
+    const second = escape.filter("\x1db\x1d", &out);
+    try std.testing.expectEqualStrings("\x1db", out[0..second.len]);
+    const third = escape.filter("cd\x1ddignored", &out);
+    try std.testing.expectEqualStrings("\x1dcd", out[0..third.len]);
+    try std.testing.expect(third.detach);
+}
+
 allocator: std.mem.Allocator,
+tty: ?Tty = null,
+escape: Escape = .{},
+detaching: bool = false,
 socket: linux.fd_t,
 display: linux.fd_t,
 attachment: ?u64 = null,
@@ -34,7 +145,7 @@ output: ?[]u8 = null,
 output_sent: usize = 0,
 drain_until: ?Socket.Deadline = null,
 
-/// Runs the client without changing local tty modes or inherited file flags.
+/// Drives a TTY with immediate input, or forwards piped input byte-for-byte.
 pub fn run(init: std.process.Init, fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !void {
     try Client.startDrive(fd, terminal, deadline);
     const stdout = std.Io.File.stdout();
@@ -56,9 +167,17 @@ pub fn run(init: std.process.Init, fd: linux.fd_t, terminal: ?u64, deadline: Soc
         if (drive.body) |buffer| init.gpa.free(buffer);
         if (drive.output) |buffer| init.gpa.free(buffer);
     }
-    while (drive.socket_open or drive.output != null)
-        try drive.step(std.Io.File.stdin().handle);
-    if (drive.input_until != null) return error.ControlOutcomeUnknown;
+    const input = std.Io.File.stdin().handle;
+    drive.tty = try Tty.open(input);
+    const result = drive.pump(input);
+    if (drive.tty) |*tty| try tty.restore(input);
+    try result;
+}
+
+fn pump(self: *Drive, fd: linux.fd_t) !void {
+    while ((self.socket_open or self.output != null) and !(self.detaching and self.input_until == null))
+        try self.step(fd);
+    if (self.input_until != null) return error.ControlOutcomeUnknown;
 }
 
 fn step(self: *Drive, input_fd: linux.fd_t) !void {
@@ -82,13 +201,21 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
     }
     var fds = [_]linux.pollfd{
         .{ .fd = if (self.socket_open) self.socket else -1, .events = linux.POLL.IN | (if (self.sending != .idle) @as(i16, linux.POLL.OUT) else 0) },
-        .{ .fd = if (self.stdin_open and self.socket_open and self.attachment != null and self.input_until == null) input_fd else -1, .events = linux.POLL.IN },
+        .{ .fd = if (self.stdin_open and !self.detaching and self.socket_open and self.attachment != null and self.input_until == null) input_fd else -1, .events = linux.POLL.IN },
         .{ .fd = if (self.output != null) self.display else -1, .events = linux.POLL.OUT },
+        .{ .fd = if (self.tty) |tty| tty.signal_fd else -1, .events = linux.POLL.IN },
     };
     switch (linux.errno(linux.poll(&fds, fds.len, timeout))) {
         .SUCCESS => {},
         .INTR => return,
         else => return error.PollFailed,
+    }
+    if (fds[3].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
+        var info: linux.signalfd_siginfo = undefined;
+        const bytes = std.mem.asBytes(&info);
+        const count = linux.read(fds[3].fd, bytes.ptr, bytes.len);
+        if (count != bytes.len) return error.TtySignalFailed;
+        return if (self.input_until != null) error.ControlOutcomeUnknown else error.DriveInterrupted;
     }
     if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readSocket();
     if (fds[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0)
@@ -104,7 +231,9 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
     if (!self.socket_open) return;
     const header_len = @sizeOf(Protocol.RequestBytes);
     const data = self.input[header_len..];
-    const read = linux.read(fd, data.ptr, data.len);
+    var raw: [Protocol.max_input_bytes - 1]u8 = undefined;
+    const target = if (self.tty != null) &raw else data;
+    const read = linux.read(fd, target.ptr, target.len);
     switch (linux.errno(read)) {
         .AGAIN, .INTR => return,
         .SUCCESS => {},
@@ -114,9 +243,15 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
         self.stdin_open = false;
         return;
     }
-    const header: Protocol.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(read) };
+    const length = if (self.tty != null) filtered: {
+        const filtered = self.escape.filter(raw[0..read], data);
+        self.detaching = filtered.detach;
+        break :filtered filtered.len;
+    } else read;
+    if (length == 0) return;
+    const header: Protocol.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(length) };
     self.input[0..header_len].* = header.encode();
-    self.input_len = header_len + read;
+    self.input_len = header_len + length;
     self.input_until = try Socket.Deadline.start(turn_ms);
 }
 

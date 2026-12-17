@@ -97,10 +97,13 @@ over the same connection, use:
 
 Drive forwards standard input and prints live snapshots. Input receipts and
 display credits are separate, so input can keep moving while the display is
-blocked. The foreground client is line-oriented on a normal terminal; it does
-not change local tty modes. EOF on stdin stops forwarding, not the child.
-Disconnect never replays input. Live resize and terminal-style rendering
-are not part of this cut.
+blocked. On a foreground TTY, drive forwards keystrokes immediately with
+local echo and line editing disabled. Press **Ctrl+]**, then **d** to detach;
+press **Ctrl+]** twice to send a literal Ctrl+]. The client restores local
+terminal settings on detach, disconnect, and handled termination signals
+(not SIGKILL). Piped input stays byte-for-byte; its EOF stops forwarding,
+not the child. Disconnect never replays input. Live resize and terminal-style
+rendering are not part of this cut. The Linux PTY smoke uses Python 3.
 
 ## Select a server
 

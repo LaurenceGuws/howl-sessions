@@ -155,6 +155,9 @@ pub fn main(init: std.process.Init) !u8 {
                             error.ChildClosed => "child closed; no change accepted",
                             error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
                             error.ControlFailed => "server could not apply the request",
+                            error.TtyNotForeground => "drive requires the foreground terminal",
+                            error.TtyModeFailed => "could not set or restore local terminal mode",
+                            error.DriveInterrupted => "drive interrupted; the remote terminal stays open",
                             error.DisplayStalled => "display stopped draining the final view",
                             else => @errorName(err),
                         };
@@ -352,4 +355,5 @@ noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cl
 
 test {
     std.testing.refAllDecls(@import("Config.zig"));
+    std.testing.refAllDecls(@import("Drive.zig"));
 }

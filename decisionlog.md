@@ -301,3 +301,10 @@ changes the shared optional label; clearing it uses the current VT title
 and tab position. Removing a terminal detaches its peer and closes its own
 child without affecting other terminals or named sessions. Keep the same
 bounded local mutation lane and inventory source.
+
+## Drive keystrokes without a TUI
+
+Only the Sessions CLI touches the foreground local TTY. Forward immediate
+input, reserve Ctrl+] then d for detach, and restore terminal state on normal
+return and handled signals. Keep piped input byte-for-byte and the existing
+plain snapshot display. No GUI, wire change, or upward dependency into Howl.
