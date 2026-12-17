@@ -1,12 +1,16 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-/// Version five also admits a read-only watch subscription.
-pub const attach = [4]u8{ 'H', 'S', 5, 1 };
-const snapshot_tag = [4]u8{ 'H', 'S', 5, 2 };
+/// Version six also admits a duplex input attachment.
+pub const attach = [4]u8{ 'H', 'S', 6, 1 };
+/// Identifies a snapshot on an attachment.
+pub const snapshot_tag = [4]u8{ 'H', 'S', 6, 2 };
 /// Requests a change-driven stream rather than a one-shot attach.
-pub const watch = [4]u8{ 'H', 'S', 5, 6 };
-const seen_tag = [4]u8{ 'H', 'S', 5, 7 };
+pub const watch = [4]u8{ 'H', 'S', 6, 6 };
+/// Requests watch credit and a separate input-admission lane on one socket.
+pub const drive = [4]u8{ 'H', 'S', 6, 8 };
+/// Tags used to choose the next bounded message length on a drive socket.
+pub const seen_tag = [4]u8{ 'H', 'S', 6, 7 };
 /// One receipt identifying the exact attachment and displayed revision.
 pub const SeenBytes = [20]u8;
 
@@ -50,9 +54,11 @@ pub const HeaderBytes = [33]u8;
 
 /// Bound for one raw terminal input submission.
 pub const max_input_bytes = 4096;
-const input_tag = [4]u8{ 'H', 'S', 5, 3 };
-const resize_tag = [4]u8{ 'H', 'S', 5, 5 };
-const result_tag = [4]u8{ 'H', 'S', 5, 4 };
+/// Identifies an input request on an attachment.
+pub const input_tag = [4]u8{ 'H', 'S', 6, 3 };
+const resize_tag = [4]u8{ 'H', 'S', 6, 5 };
+/// Identifies a control receipt on an attachment.
+pub const result_tag = [4]u8{ 'H', 'S', 6, 4 };
 /// Control header: tag, attachment ID, payload length.
 pub const RequestBytes = [14]u8;
 /// Input result: tag, attachment ID, outcome code.

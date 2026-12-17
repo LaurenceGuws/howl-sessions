@@ -9,6 +9,7 @@ const Config = @import("session_config");
 const Tcp = @import("session_tcp");
 const Wire = @import("session_wire");
 const turn_ms = 3000;
+const DriveRead = enum { tag, seen, input_header, input_body };
 const Phase = enum { hello, snapshot, request_header, request_body, result, watch_ack, watch_idle };
 
 const Peer = struct {
@@ -24,6 +25,12 @@ const Peer = struct {
     result: Wire.ResultBytes = undefined,
     attachment: u64 = 0,
     watch: bool = false,
+    drive: bool = false,
+    drive_read: DriveRead = .tag,
+    drive_read_until: ?Tcp.Deadline = null,
+    drive_receipt: bool = false,
+    drive_receipt_sent: usize = 0,
+    drive_receipt_until: ?Tcp.Deadline = null,
     revision: u64 = 0,
     sent: usize = 0,
 };
@@ -83,7 +90,7 @@ pub fn endpoint(self: *const Server) std.Io.net.Ip4Address {
 /// frame to send or await. An unresponsive watcher still has its turn deadline.
 pub fn watchPending(self: *const Server) bool {
     const peer = self.peer orelse return false;
-    return peer.watch and (peer.phase != .watch_idle or peer.revision != self.terminal.observation().semanticSequence());
+    return peer.watch and (peer.drive_receipt or peer.phase != .watch_idle or peer.revision != self.terminal.observation().semanticSequence());
 }
 
 /// One bounded readiness turn. Terminal work does not require a socket event.
@@ -94,14 +101,11 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         try self.queueSnapshot(peer);
     };
     var wait_ms = timeout_ms;
-    if (self.peer) |peer| if (peer.phase != .watch_idle) {
-        const remaining = try peer.deadline.remaining();
-        if (remaining == 0) {
-            self.detach();
-        } else {
-            wait_ms = if (wait_ms < 0) remaining else @min(wait_ms, remaining);
-        }
-    };
+    if (self.peer) |peer| {
+        const limit = try peerWait(&peer);
+        if (limit == 0) self.detach() else if (limit > 0)
+            wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
+    }
     var fds = [_]linux.pollfd{
         try self.terminal.pollMaster(),
         .{ .fd = self.wake.fd, .events = linux.POLL.IN },
@@ -109,10 +113,16 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         .{ .fd = -1, .events = 0 },
         .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN },
     };
-    if (self.peer) |peer| fds[3] = .{
-        .fd = peer.fd,
-        .events = if (peer.phase == .snapshot or peer.phase == .result) linux.POLL.OUT else linux.POLL.IN,
-    };
+    if (self.peer) |peer| {
+        const frame_writable = peer.phase == .snapshot or peer.phase == .result;
+        const readable = if (peer.drive and peer.phase != .hello) !peer.drive_receipt else !frame_writable;
+        const writable = frame_writable or peer.drive_receipt;
+        fds[3] = .{
+            .fd = peer.fd,
+            .events = (if (readable) @as(i16, linux.POLL.IN) else 0) |
+                (if (writable) @as(i16, linux.POLL.OUT) else 0),
+        };
+    }
     switch (linux.errno(linux.poll(&fds, fds.len, wait_ms))) {
         .SUCCESS => {},
         .INTR => return .more,
@@ -124,7 +134,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         return error.ShutdownDescriptorFailed;
     try self.wake.service(self.terminal, fds[1].revents);
     try self.terminal.serviceMaster(fds[0].revents);
-    if (self.peer) |peer| if (peer.phase != .watch_idle and try peer.deadline.remaining() == 0) {
+    if (self.peer) |peer| if (try peerWait(&peer) == 0) {
         self.detach();
     };
     try self.servicePeer(fds[3].revents);
@@ -134,6 +144,17 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         return error.ListenerClosed;
     if (listening & linux.POLL.IN != 0) try self.accept();
     return .more;
+}
+
+fn peerWait(peer: *const Peer) !i32 {
+    var wait: i32 = if (peer.phase == .watch_idle) -1 else try peer.deadline.remaining();
+    for ([_]?Tcp.Deadline{ peer.drive_read_until, peer.drive_receipt_until }) |maybe| {
+        if (maybe) |deadline| {
+            const remaining = try deadline.remaining();
+            wait = if (wait < 0) remaining else @min(wait, remaining);
+        }
+    }
+    return wait;
 }
 
 fn accept(self: *Server) !void {
@@ -211,6 +232,19 @@ fn servicePeer(self: *Server, ready: i16) !void {
         self.detach();
         return;
     }
+    if (peer.drive and peer.phase != .hello) {
+        if (ready & linux.POLL.IN != 0 and !peer.drive_receipt) try self.readDrive(peer);
+        const current = if (self.peer) |*present| present else return;
+        if (ready & linux.POLL.OUT != 0) {
+            // Finish a partially sent snapshot before any receipt. An
+            // untouched snapshot does not delay an input acceptance receipt.
+            if (current.drive_receipt and (current.phase != .snapshot or current.sent == 0))
+                self.writeDriveReceipt(current)
+            else if (current.phase == .snapshot)
+                try self.writePeer(current);
+        }
+        return;
+    }
     switch (peer.phase) {
         .snapshot, .result => if (ready & linux.POLL.OUT != 0) try self.writePeer(peer),
         .hello, .request_header, .request_body, .watch_ack, .watch_idle => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
@@ -241,7 +275,8 @@ fn readPeer(self: *Server, peer: *Peer) !void {
     }
     peer.received += count;
     if (peer.phase == .hello and !std.mem.eql(u8, buffer[0..peer.received], Wire.attach[0..peer.received]) and
-        !std.mem.eql(u8, buffer[0..peer.received], Wire.watch[0..peer.received]))
+        !std.mem.eql(u8, buffer[0..peer.received], Wire.watch[0..peer.received]) and
+        !std.mem.eql(u8, buffer[0..peer.received], Wire.drive[0..peer.received]))
     {
         self.detach();
         return;
@@ -255,7 +290,8 @@ fn readPeer(self: *Server, peer: *Peer) !void {
                 return;
             };
             peer.attachment = self.last_attachment;
-            peer.watch = std.mem.eql(u8, buffer, &Wire.watch);
+            peer.drive = std.mem.eql(u8, buffer, &Wire.drive);
+            peer.watch = peer.drive or std.mem.eql(u8, buffer, &Wire.watch);
             try self.queueSnapshot(peer);
         },
         .watch_ack => {
@@ -281,11 +317,7 @@ fn readPeer(self: *Server, peer: *Peer) !void {
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Tcp.Deadline.start(turn_ms);
             const outcome: Wire.ControlResult = switch (peer.kind) {
-                .input => if (self.terminal.queueInput(buffer)) |_| .accepted else |err| switch (err) {
-                    error.InputPending => .busy,
-                    error.ChildClosed => .closed,
-                    error.InputTooLarge => .failed,
-                },
+                .input => self.queueInput(buffer),
                 .resize => self.resize(Wire.Size.decode(buffer[0..@sizeOf(Wire.Size.Bytes)])),
             };
             peer.result = outcome.encode(peer.attachment);
@@ -293,6 +325,105 @@ fn readPeer(self: *Server, peer: *Peer) !void {
         },
         .snapshot, .result => {},
     }
+}
+
+fn readDrive(self: *Server, peer: *Peer) !void {
+    const buffer: []u8 = switch (peer.drive_read) {
+        .tag => peer.header[0..4],
+        .seen => peer.header[0..@sizeOf(Wire.SeenBytes)],
+        .input_header => peer.header[0..@sizeOf(Wire.RequestBytes)],
+        .input_body => peer.body[0..peer.length],
+    };
+    const suffix = buffer[peer.received..];
+    const count = linux.recvfrom(peer.fd, suffix.ptr, suffix.len, 0, null, null);
+    switch (linux.errno(count)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => if (count == 0) {
+            self.detach();
+            return;
+        },
+        else => {
+            self.detach();
+            return;
+        },
+    }
+    if (peer.drive_read == .tag and peer.received == 0)
+        peer.drive_read_until = try Tcp.Deadline.start(turn_ms);
+    peer.received += count;
+    if (peer.received < buffer.len) return;
+    switch (peer.drive_read) {
+        .tag => {
+            peer.drive_read = if (std.mem.eql(u8, buffer, &Wire.seen_tag))
+                .seen
+            else if (std.mem.eql(u8, buffer, &Wire.input_tag))
+                .input_header
+            else {
+                self.detach();
+                return;
+            };
+        },
+        .seen => {
+            const seen: Wire.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
+            if (peer.phase != .watch_ack or !seen.matches(peer.header[0..@sizeOf(Wire.SeenBytes)])) {
+                self.detach();
+                return;
+            }
+            peer.phase = .watch_idle;
+            resetDriveRead(peer);
+        },
+        .input_header => {
+            const request = Wire.Request.decode(peer.header[0..@sizeOf(Wire.RequestBytes)], peer.attachment) catch {
+                self.detach();
+                return;
+            };
+            peer.length = request.length;
+            peer.received = 0;
+            peer.drive_read = .input_body;
+        },
+        .input_body => {
+            peer.drive_receipt_until = try Tcp.Deadline.start(turn_ms);
+            peer.result = self.queueInput(buffer).encode(peer.attachment);
+            peer.drive_receipt = true;
+            peer.drive_receipt_sent = 0;
+            resetDriveRead(peer);
+        },
+    }
+}
+
+fn resetDriveRead(peer: *Peer) void {
+    peer.drive_read = .tag;
+    peer.received = 0;
+    peer.drive_read_until = null;
+}
+
+fn writeDriveReceipt(self: *Server, peer: *Peer) void {
+    const suffix = peer.result[peer.drive_receipt_sent..];
+    const count = linux.sendto(peer.fd, suffix.ptr, suffix.len, linux.MSG.NOSIGNAL, null, 0);
+    switch (linux.errno(count)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => if (count == 0) {
+            self.detach();
+            return;
+        },
+        else => {
+            self.detach();
+            return;
+        },
+    }
+    peer.drive_receipt_sent += count;
+    if (peer.drive_receipt_sent == peer.result.len) {
+        peer.drive_receipt = false;
+        peer.drive_receipt_until = null;
+    }
+}
+
+fn queueInput(self: *Server, bytes: []const u8) Wire.ControlResult {
+    self.terminal.queueInput(bytes) catch |err| return switch (err) {
+        error.InputPending => .busy,
+        error.ChildClosed => .closed,
+        error.InputTooLarge => .failed,
+    };
+    return .accepted;
 }
 
 fn resize(self: *Server, size: Wire.Size) Wire.ControlResult {
@@ -377,7 +508,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         const invalid = try Tcp.connect(loop.endpoint());
         defer Tcp.close(invalid);
         try stepTest(&loop);
-        try sendTest(invalid, &.{ 'H', 'S', 6, 1 });
+        try sendTest(invalid, &.{ 'H', 'S', 7, 1 });
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
     }
@@ -445,6 +576,14 @@ test "loopback reconnect observes the same child after canonical progress while 
 }
 
 test "watch holds one frame while the terminal advances and then sends the latest cut" {
+    try exerciseWatch(false);
+}
+
+test "duplex receives two input receipts before acknowledging the pending view" {
+    try exerciseWatch(true);
+}
+
+fn exerciseWatch(drive: bool) !void {
     var terminal: Terminal = undefined;
     try terminal.start(std.testing.allocator, .{
         .executable = "/usr/bin/bash",
@@ -471,12 +610,12 @@ test "watch holds one frame while the terminal advances and then sends the lates
     const watcher = try Tcp.connect(server.endpoint());
     defer Tcp.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, &Wire.watch);
+    try sendTest(watcher, if (drive) &Wire.drive else &Wire.watch);
     const first = try receiveWatchHeader(&server, watcher);
 
-    try terminal.queueInput("advance\n");
+    if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");
     try waitForRow(&server, "after:1");
-    try terminal.queueInput("advance\n");
+    if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");
     try waitForRow(&server, "after:2");
 
     try std.testing.expectEqual(Phase.watch_ack, server.peer.?.phase);
@@ -490,6 +629,15 @@ test "watch holds one frame while the terminal advances and then sends the lates
     try std.testing.expectEqual(first.attachment, latest.attachment);
     try std.testing.expect(latest.revision > first.revision);
     try std.testing.expectEqual(terminal.observation().semanticSequence(), latest.revision);
+}
+
+fn sendDriveTest(server: *Server, socket: linux.fd_t, attachment: u64, payload: []const u8) !void {
+    const header = (Wire.Request{ .kind = .input, .attachment = attachment, .length = @intCast(payload.len) }).encode();
+    try sendTest(socket, &header);
+    try sendTest(socket, payload);
+    var receipt: Wire.ResultBytes = undefined;
+    try receiveTest(server, socket, &receipt);
+    try std.testing.expectEqual(Wire.ControlResult.accepted, try Wire.ControlResult.decode(&receipt, attachment));
 }
 
 fn receiveWatchHeader(server: *Server, socket: linux.fd_t) !Wire.Header {
