@@ -1,7 +1,7 @@
 //! Foreground attach with an optional one-shot input or resize request.
 const std = @import("std");
 const linux = std.os.linux;
-const Tcp = @import("session_tcp");
+const Socket = @import("session_socket");
 const Wire = @import("session_wire");
 
 /// Client-owned frame; release it after use.
@@ -24,12 +24,12 @@ pub const Snapshot = struct {
 pub const Action = union(enum) { observe, input: []const u8, resize: Wire.Size };
 
 /// Connects, sends the versioned attach request, and reads one bounded snapshot.
-pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, action: Action, timeout_ms: u32) !Snapshot {
+pub fn attach(allocator: std.mem.Allocator, endpoint: Socket.Endpoint, action: Action, timeout_ms: u32) !Snapshot {
     if (action == .input and (action.input.len == 0 or action.input.len > Wire.max_input_bytes))
         return error.InvalidInputSize;
-    const deadline = try Tcp.Deadline.start(timeout_ms);
+    const deadline = try Socket.Deadline.start(timeout_ms);
     const fd = try connect(endpoint, deadline);
-    defer Tcp.close(fd);
+    defer Socket.close(fd);
 
     try writeAll(fd, deadline, &Wire.attach);
     var bytes: Wire.HeaderBytes = undefined;
@@ -47,23 +47,23 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, act
 /// A read-only stream with at most one unacknowledged snapshot.
 pub const Watch = struct {
     fd: linux.fd_t,
-    first_deadline: Tcp.Deadline,
+    first_deadline: Socket.Deadline,
     attachment: ?u64 = null,
     revision: u64 = 0,
     pending: bool = false,
 
     /// Opens the read-only watch mode. It never submits a control request.
-    pub fn open(endpoint: std.Io.net.Ip4Address) !Watch {
-        const deadline = try Tcp.Deadline.start(3000);
+    pub fn open(endpoint: Socket.Endpoint) !Watch {
+        const deadline = try Socket.Deadline.start(3000);
         const fd = try connect(endpoint, deadline);
-        errdefer Tcp.close(fd);
+        errdefer Socket.close(fd);
         try writeAll(fd, deadline, &Wire.watch);
         return .{ .fd = fd, .first_deadline = deadline };
     }
 
     /// Closes the connection independently of the terminal.
     pub fn deinit(self: *Watch) void {
-        Tcp.close(self.fd);
+        Socket.close(self.fd);
         self.* = undefined;
     }
 
@@ -87,7 +87,7 @@ pub const Watch = struct {
                     .SUCCESS => if (count == 0) return null,
                     else => return error.ReceiveFailed,
                 }
-                const frame_deadline = try Tcp.Deadline.start(3000);
+                const frame_deadline = try Socket.Deadline.start(3000);
                 try readAll(self.fd, frame_deadline, bytes[1..]);
                 break :next_frame frame_deadline;
             }
@@ -108,23 +108,23 @@ pub const Watch = struct {
     pub fn acknowledge(self: *Watch) !void {
         if (!self.pending) return error.NoPendingSnapshot;
         const seen: Wire.Seen = .{ .attachment = self.attachment.?, .revision = self.revision };
-        try writeAll(self.fd, try Tcp.Deadline.start(3000), &seen.encode());
+        try writeAll(self.fd, try Socket.Deadline.start(3000), &seen.encode());
         self.pending = false;
     }
 };
 
 /// Opens duplex mode with the ordinary attachment handshake deadline.
-pub fn openDrive(endpoint: std.Io.net.Ip4Address) !linux.fd_t {
-    const deadline = try Tcp.Deadline.start(3000);
+pub fn openDrive(endpoint: Socket.Endpoint) !linux.fd_t {
+    const deadline = try Socket.Deadline.start(3000);
     const fd = try connect(endpoint, deadline);
-    errdefer Tcp.close(fd);
+    errdefer Socket.close(fd);
     try writeAll(fd, deadline, &Wire.drive);
     return fd;
 }
 
-fn connect(endpoint: std.Io.net.Ip4Address, deadline: Tcp.Deadline) !linux.fd_t {
-    const fd = try Tcp.connect(endpoint);
-    errdefer Tcp.close(fd);
+fn connect(endpoint: Socket.Endpoint, deadline: Socket.Deadline) !linux.fd_t {
+    const fd = try Socket.connect(endpoint);
+    errdefer Socket.close(fd);
 
     try wait(fd, linux.POLL.OUT, deadline);
     var connect_error: c_int = 0;
@@ -132,10 +132,11 @@ fn connect(endpoint: std.Io.net.Ip4Address, deadline: Tcp.Deadline) !linux.fd_t 
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&connect_error), &length)) != .SUCCESS or
         length != @sizeOf(c_int) or connect_error != 0) return error.ConnectFailed;
 
+    if (endpoint == .unix and !Socket.sameAccount(fd)) return error.SocketPeerNotOwner;
     return fd;
 }
 
-fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Tcp.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {
+fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {
     const header = try Wire.Header.decode(bytes);
     const body = try allocator.alloc(u8, header.length);
     errdefer allocator.free(body);
@@ -144,7 +145,7 @@ fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Tcp.Dead
     return .{ .header = header, .body = body };
 }
 
-fn control(fd: linux.fd_t, deadline: Tcp.Deadline, attachment: u64, kind: Wire.Request.Kind, payload: []const u8) !void {
+fn control(fd: linux.fd_t, deadline: Socket.Deadline, attachment: u64, kind: Wire.Request.Kind, payload: []const u8) !void {
     const request = (Wire.Request{ .kind = kind, .attachment = attachment, .length = @intCast(payload.len) }).encode();
     try writeAll(fd, deadline, &request);
     writeAll(fd, deadline, payload) catch return error.ControlOutcomeUnknown;
@@ -159,7 +160,7 @@ fn control(fd: linux.fd_t, deadline: Tcp.Deadline, attachment: u64, kind: Wire.R
     }
 }
 
-fn writeAll(fd: linux.fd_t, deadline: Tcp.Deadline, bytes: []const u8) !void {
+fn writeAll(fd: linux.fd_t, deadline: Socket.Deadline, bytes: []const u8) !void {
     var request = bytes;
     while (request.len != 0) {
         try wait(fd, linux.POLL.OUT, deadline);
@@ -175,7 +176,7 @@ fn writeAll(fd: linux.fd_t, deadline: Tcp.Deadline, bytes: []const u8) !void {
     }
 }
 
-fn readAll(fd: linux.fd_t, deadline: Tcp.Deadline, output: []u8) !void {
+fn readAll(fd: linux.fd_t, deadline: Socket.Deadline, output: []u8) !void {
     var remaining = output;
     while (remaining.len != 0) {
         try wait(fd, linux.POLL.IN, deadline);
@@ -191,7 +192,7 @@ fn readAll(fd: linux.fd_t, deadline: Tcp.Deadline, output: []u8) !void {
     }
 }
 
-fn wait(fd: linux.fd_t, events: i16, deadline: ?Tcp.Deadline) !void {
+fn wait(fd: linux.fd_t, events: i16, deadline: ?Socket.Deadline) !void {
     var fds = [_]linux.pollfd{.{ .fd = fd, .events = events }};
     while (true) {
         const remaining = if (deadline) |limit| try limit.remaining() else -1;

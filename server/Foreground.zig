@@ -9,10 +9,12 @@ const Config = @import("session_config");
 pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
     const config = try Config.read(init.io, config_path);
-    // The present peer is read-only but unauthenticated. The endpoint is
-    // generic; this foreground policy stays local until peer auth exists.
-    if (config.listen.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
+    // Only the Unix endpoint authenticates the account. TCP stays a loopback development transport.
+    if (config.listen == .tcp and config.listen.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
 
+    var listener = try Server.openListener(config.listen);
+    var transferred = false;
+    defer if (!transferred) listener.deinit();
     var shutdown = try Shutdown.open();
     defer shutdown.deinit();
     var terminal: Terminal = undefined;
@@ -26,9 +28,13 @@ pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []co
     });
     defer terminal.deinit();
 
-    var server = try Server.init(init.gpa, &terminal, config.listen);
+    var server = try Server.ownListener(init.gpa, &terminal, listener);
+    transferred = true;
     defer server.deinit();
-    try out.print("listening {f}\n", .{server.endpoint()});
+    switch (server.listener.endpoint) {
+        .tcp => |address| try out.print("listening {f}\n", .{address}),
+        .unix => |path| try out.print("listening unix:{s}\n", .{path.slice()}),
+    }
     try out.flush();
     while (true) {
         if (terminal.output_closed) if (terminal.child_exit) |result| {

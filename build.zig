@@ -29,7 +29,9 @@ pub fn build(b: *std.Build) void {
     const config = b.createModule(.{ .root_source_file = b.path("server/Config.zig"), .target = target, .optimize = optimize });
     config.addImport("lua_mod", lua);
     const config_tests = b.addTest(.{ .name = "session-config", .root_module = config });
-    const tcp = b.createModule(.{ .root_source_file = b.path("transport/Tcp.zig"), .target = target, .optimize = optimize });
+    const socket = b.createModule(.{ .root_source_file = b.path("transport/Socket.zig"), .target = target, .optimize = optimize });
+    config.addImport("session_socket", socket);
+    const socket_tests = b.addTest(.{ .name = "session-socket", .root_module = socket });
     const wire = b.createModule(.{ .root_source_file = b.path("protocol/Wire.zig"), .target = target, .optimize = optimize });
     const wire_tests = b.addTest(.{ .name = "session-wire", .root_module = wire });
     const server = b.createModule(.{
@@ -39,7 +41,7 @@ pub fn build(b: *std.Build) void {
         .single_threaded = true,
     });
     server.addImport("session_terminal", terminal);
-    server.addImport("session_tcp", tcp);
+    server.addImport("session_socket", socket);
     server.addImport("session_wire", wire);
     server.addImport("session_config", config);
     const server_tests = b.addTest(.{ .name = "session-server", .root_module = server });
@@ -62,7 +64,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .single_threaded = true,
     });
-    linux_host.addImport("session_tcp", tcp);
+    linux_host.addImport("session_socket", socket);
     linux_host.addImport("session_wire", wire);
     linux_host.addImport("hopward", b.dependency("hopward", .{
         .target = target,
@@ -106,6 +108,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&integration.step);
     check.dependOn(&server_tests.step);
     check.dependOn(&wire_tests.step);
+    check.dependOn(&socket_tests.step);
     check.dependOn(&config_tests.step);
     check.dependOn(&audit.step);
     check.dependOn(&cli.step);
@@ -113,6 +116,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(integration).step);
     tests.dependOn(&b.addRunArtifact(server_tests).step);
     tests.dependOn(&b.addRunArtifact(wire_tests).step);
+    tests.dependOn(&b.addRunArtifact(socket_tests).step);
     tests.dependOn(&b.addRunArtifact(config_tests).step);
     const cli_cases = .{
         .{ &.{}, "completion" },
@@ -120,6 +124,7 @@ pub fn build(b: *std.Build) void {
         .{ &.{"--version"}, manifest.version },
         .{ &.{ "attach", "--help" }, "IPV4" },
         .{ &.{ "attach", "route", "--help" }, "ROUTE" },
+        .{ &.{ "attach", "socket", "--help" }, "PATH" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
         .{ &.{ "completion", "bash" }, "howl-session" },
         .{ &.{ "completion", "fish" }, "howl-session" },

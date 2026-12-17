@@ -5,7 +5,7 @@ const build_options = @import("build_options");
 const Foreground = @import("session_foreground");
 const Host = @import("session_linux_host");
 
-const Action = enum { attach, attach_route, completion, serve };
+const Action = enum { attach, attach_route, attach_socket, completion, serve };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -67,14 +67,21 @@ const root: G.Command = .{
             .{ .name = "IPV4", .description = "Numeric IPv4 address" },
             .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
         },
-        .children = &.{.{
+        .children = &.{ .{
             .name = "route",
             .description = "Attach through an already active Hopward route",
             .action = .attach_route,
             .delimiter = .forbidden,
             .help_standalone = true,
             .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
-        }},
+        }, .{
+            .name = "socket",
+            .description = "Attach to a same-account Unix socket",
+            .action = .attach_socket,
+            .delimiter = .forbidden,
+            .help_standalone = true,
+            .arguments = &.{.{ .name = "PATH", .description = "Absolute Unix socket pathname" }},
+        } },
     }, .{
         .name = "completion",
         .description = "Generate a sourceable shell completion script",
@@ -120,11 +127,12 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .attach_route => Host.attach(
+                .attach, .attach_route, .attach_socket => Host.attach(
                     init,
                     switch (call.action) {
                         .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },
                         .attach_route => .{ .route = call.argument(0).?.text },
+                        .attach_socket => .{ .unix = call.argument(0).?.text },
                         else => return 2,
                     },
                     if (call.option("input")) |value| value.text else null,
@@ -140,6 +148,9 @@ pub fn main(init: std.process.Init) !u8 {
                         error.InvalidHopwardReply => "no valid endpoint reply from Hopward; check resident version",
                         error.InvalidPort => "port must be 1 through 65535",
                         error.InvalidAddress => "use a numeric IPv4 address",
+                        error.InvalidSocketPath => "use an absolute Unix socket pathname",
+                        error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
+                        error.SocketPeerNotOwner => "the socket peer is not running as this account",
                         error.AttachTimedOut => "server did not complete the attach handshake in time",
                         error.InvalidInputSize => "input must be 1 through 4096 bytes",
                         error.ControlOutcomeUnknown => "control acknowledgment missing; verify state before retrying",
@@ -152,7 +163,7 @@ pub fn main(init: std.process.Init) !u8 {
                     };
                     try reportError(init, "attach", message);
                     return switch (err) {
-                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidRouteName => 2,
+                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidRouteName, error.InvalidSocketPath => 2,
                         else => 1,
                     };
                 },
@@ -162,11 +173,14 @@ pub fn main(init: std.process.Init) !u8 {
                         const message = switch (err) {
                             error.AbsoluteProgramRequired => "provide an absolute program path after --",
                             error.ExternalBindRequiresPeerAuthentication => "non-loopback listening requires peer authentication",
+                            error.InvalidSocketPath => "use an absolute Unix socket pathname",
+                            error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
+                            error.SocketPathOccupied => "socket pathname already exists; refusing to replace it",
                             else => @errorName(err),
                         };
                         try reportError(init, "serve", message);
                         return switch (err) {
-                            error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication => 2,
+                            error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath => 2,
                             else => 1,
                         };
                     };

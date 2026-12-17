@@ -2,7 +2,7 @@
 //! separate readiness; display consumption only governs the snapshot credit.
 const std = @import("std");
 const linux = std.os.linux;
-const Tcp = @import("session_tcp");
+const Socket = @import("session_socket");
 const Wire = @import("session_wire");
 const Client = @import("Client.zig");
 const Drive = @This();
@@ -22,22 +22,22 @@ header: Wire.HeaderBytes = undefined,
 snapshot_header: Wire.Header = undefined,
 body: ?[]u8 = null,
 received: usize = 0,
-read_until: ?Tcp.Deadline = null,
+read_until: ?Socket.Deadline = null,
 input: [@sizeOf(Wire.RequestBytes) + Wire.max_input_bytes]u8 = undefined,
 input_len: usize = 0,
-input_until: ?Tcp.Deadline = null,
+input_until: ?Socket.Deadline = null,
 seen: Wire.SeenBytes = undefined,
 seen_pending: bool = false,
 sending: Send = .idle,
 sent: usize = 0,
 output: ?[]u8 = null,
 output_sent: usize = 0,
-drain_until: ?Tcp.Deadline = null,
+drain_until: ?Socket.Deadline = null,
 
 /// Runs the client without changing local tty modes or inherited file flags.
-pub fn run(init: std.process.Init, endpoint: std.Io.net.Ip4Address) !void {
+pub fn run(init: std.process.Init, endpoint: Socket.Endpoint) !void {
     const fd = try Client.openDrive(endpoint);
-    defer Tcp.close(fd);
+    defer Socket.close(fd);
     const stdout = std.Io.File.stdout();
     const kind = (try stdout.stat(init.io)).kind;
     // Reopen pipes and terminals as a separate open file description so
@@ -50,9 +50,9 @@ pub fn run(init: std.process.Init, endpoint: std.Io.net.Ip4Address) !void {
         .CLOEXEC = true,
         .NOCTTY = true,
     }, 0) else stdout.handle;
-    defer if (separate) Tcp.close(display);
+    defer if (separate) Socket.close(display);
 
-    var drive: Drive = .{ .allocator = init.gpa, .socket = fd, .display = display, .read_until = try Tcp.Deadline.start(turn_ms) };
+    var drive: Drive = .{ .allocator = init.gpa, .socket = fd, .display = display, .read_until = try Socket.Deadline.start(turn_ms) };
     defer {
         if (drive.body) |buffer| init.gpa.free(buffer);
         if (drive.output) |buffer| init.gpa.free(buffer);
@@ -64,7 +64,7 @@ pub fn run(init: std.process.Init, endpoint: std.Io.net.Ip4Address) !void {
 
 fn step(self: *Drive, input_fd: linux.fd_t) !void {
     var timeout: i32 = -1;
-    for ([_]?Tcp.Deadline{ self.read_until, self.input_until, self.drain_until }, 0..) |limit, index| {
+    for ([_]?Socket.Deadline{ self.read_until, self.input_until, self.drain_until }, 0..) |limit, index| {
         if (limit) |deadline| {
             const remaining = try deadline.remaining();
             if (remaining == 0) return switch (index) {
@@ -118,7 +118,7 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
     const header: Wire.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(read) };
     self.input[0..header_len].* = header.encode();
     self.input_len = header_len + read;
-    self.input_until = try Tcp.Deadline.start(turn_ms);
+    self.input_until = try Socket.Deadline.start(turn_ms);
 }
 
 fn readSocket(self: *Drive) !void {
@@ -139,10 +139,10 @@ fn readSocket(self: *Drive) !void {
         if (self.receive != .tag or self.received != 0 or self.attachment == null) return error.PeerClosed;
         self.socket_open = false;
         self.read_until = null;
-        if (self.output != null) self.drain_until = try Tcp.Deadline.start(turn_ms);
+        if (self.output != null) self.drain_until = try Socket.Deadline.start(turn_ms);
         return;
     }
-    if (self.read_until == null) self.read_until = try Tcp.Deadline.start(turn_ms);
+    if (self.read_until == null) self.read_until = try Socket.Deadline.start(turn_ms);
     self.received += read;
     if (self.received != target.len) return;
     switch (self.receive) {

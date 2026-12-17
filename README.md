@@ -22,7 +22,7 @@ loop; only the PTY observes and reaps the child. Local input is a single
 4 KiB slot, ordered between older and newer VT replies. Resize prepares the
 VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 
-`server/Server.zig` takes an explicit IPv4 bind endpoint. Its single-peer
+`server/Server.zig` takes an explicit IPv4 or Unix bind endpoint. Its single-peer
 integration test uses an ephemeral `127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
 The first peer disconnects, local input advances the detached child, and a
 new TCP connection sees the newer row and the same child PID. The test admits
@@ -30,7 +30,8 @@ no terminal input and does not select a full-view wire encoding. There is no ins
 resident, external listener, standalone client, release or deployment.
 
 The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
-5.5 patch release. It produces a typed numeric IPv4 address and port. For example:
+5.5 patch release. It selects either an explicit IPv4 endpoint or a Unix socket.
+A loopback example:
 
     return { listen = { host = "127.0.0.1", port = 0 } }
 
@@ -108,6 +109,24 @@ is not proof the destination is healthy; the normal Sessions handshake must
 still succeed. No direct-address fallback or automatic retry is attempted.
 Use a Hopward resident that supports the typed endpoint query.
 
+For same-account use, put the socket in an existing private directory owned
+by the account, preferably under its OS-managed runtime directory:
+
+    return { listen = { socket = "/run/user/1000/howl-private/session.sock" } }
+
+Start with that Lua config, then attach with:
+
+    howl-session attach socket /run/user/1000/howl-private/session.sock --drive
+
+This mode opens no TCP listener. The server creates a mode-0600 socket, checks
+the peer UID, and refuses any occupied pathname. The client also checks the
+peer UID, including when the peer is OpenSSH. For cross-machine use, forward
+an owner-private local Unix socket to the remote one with OpenSSH
+(local socket to remote socket); no application TCP port is needed. Attach to
+the local socket with the same command. SSH carries the existing Sessions
+wire bytes unchanged. Loopback TCP remains an unauthenticated development
+option, not a substitute for the account boundary.
+
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
 
@@ -120,10 +139,10 @@ are created, attached, detached, serviced, recovered and destroyed.
 - server/ owns the PTY, canonical VT, config, attachments and foreground lifetime.
 - hosts/linux/ owns local stdin, display and the network client.
 - protocol/ owns wire values and their validation, without PTY, Lua or host imports.
-- transport/ owns shared Linux TCP and deadline primitives.
+- transport/ owns Linux stream endpoints and deadline primitives.
 - cmd/ composes the public server and host entry points in one executable.
 
-The Linux host imports only the protocol, TCP and the Hopward module. It
+The Linux host imports only the protocol, stream endpoints and the Hopward module. It
 cannot import the server, PTY or VT by module name. The server has no Linux-host
 import. There are no placeholder platform roots.
 

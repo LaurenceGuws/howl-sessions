@@ -3,26 +3,29 @@ const std = @import("std");
 const Client = @import("Client.zig");
 const Drive = @import("Drive.zig");
 const Hopward = @import("hopward");
+const Socket = @import("session_socket");
 
 /// The route is explicit; direct attach never asks the local resident.
 pub const Address = union(enum) {
     tcp: struct { host: []const u8, port: u64 },
     route: []const u8,
+    unix: []const u8,
 };
 
-fn resolve(init: std.process.Init, address: Address) !std.Io.net.Ip4Address {
+fn resolve(init: std.process.Init, address: Address) !Socket.Endpoint {
     switch (address) {
         .tcp => |direct| {
             if (direct.port == 0 or direct.port > std.math.maxInt(u16)) return error.InvalidPort;
-            return std.Io.net.Ip4Address.parse(direct.host, @intCast(direct.port)) catch return error.InvalidAddress;
+            return .{ .tcp = std.Io.net.Ip4Address.parse(direct.host, @intCast(direct.port)) catch return error.InvalidAddress };
         },
+        .unix => |path| return .{ .unix = try Socket.Path.parse(path) },
         .route => |name| {
             // Use the current loaded plan, not a disk config or a cached activation.
             const endpoint = Hopward.client.resolve(init.io, init.environ_map.get("XDG_RUNTIME_DIR"), name, null) catch |err| switch (err) {
                 error.EndOfStream, error.InvalidMessage, error.InvalidEndpointReply => return error.InvalidHopwardReply,
                 else => return err,
             };
-            return endpoint.address();
+            return .{ .tcp = endpoint.address() };
         },
     }
 }

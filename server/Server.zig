@@ -6,13 +6,13 @@ const linux = std.os.linux;
 const Terminal = @import("session_terminal");
 const Config = @import("session_config");
 
-const Tcp = @import("session_tcp");
+const Socket = @import("session_socket");
 const Wire = @import("session_wire");
 const turn_ms = 3000;
 const hello_capacity = 4;
 const Hello = struct {
     fd: linux.fd_t,
-    deadline: Tcp.Deadline,
+    deadline: Socket.Deadline,
     bytes: [Wire.attach.len]u8 = undefined,
     received: usize = 0,
 };
@@ -21,7 +21,7 @@ const Phase = enum { snapshot, request_header, request_body, result, watch_ack, 
 
 const Peer = struct {
     fd: linux.fd_t,
-    deadline: Tcp.Deadline,
+    deadline: Socket.Deadline,
     phase: Phase = .snapshot,
     header: [@max(@sizeOf(Wire.RequestBytes), @sizeOf(Wire.SeenBytes))]u8 = undefined,
     body: [Wire.max_input_bytes]u8 = undefined,
@@ -34,10 +34,10 @@ const Peer = struct {
     watch: bool = false,
     drive: bool = false,
     drive_read: DriveRead = .tag,
-    drive_read_until: ?Tcp.Deadline = null,
+    drive_read_until: ?Socket.Deadline = null,
     drive_receipt: bool = false,
     drive_receipt_sent: usize = 0,
-    drive_receipt_until: ?Tcp.Deadline = null,
+    drive_receipt_until: ?Socket.Deadline = null,
     revision: u64 = 0,
     sent: usize = 0,
 };
@@ -49,51 +49,39 @@ comptime {
 allocator: std.mem.Allocator,
 terminal: *Terminal,
 wake: Terminal.ChildWake,
-listener: linux.fd_t,
-address: linux.sockaddr.in,
+listener: Socket.Listener,
 hellos: [hello_capacity]?Hello = @splat(null),
 peer: ?Peer = null,
 last_attachment: u64 = 0,
 
-/// Binds an explicit IPv4 address and port for a preexisting terminal.
-/// Port zero asks the OS to choose a free port.
-pub fn init(allocator: std.mem.Allocator, terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
-    const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
-    const listener: linux.fd_t = @intCast(opened);
-    errdefer Tcp.close(listener);
-    var address: linux.sockaddr.in = .{
-        .port = std.mem.nativeToBig(u16, bind_address.port),
-        .addr = @bitCast(bind_address.bytes),
-    };
-    // zig-audit: acknowledge ptr_cast
-    // reason: Linux expects a generic sockaddr pointer with the exact sockaddr.in storage and length passed here.
-    const socket_address: *linux.sockaddr = @ptrCast(&address);
-    if (linux.errno(linux.bind(listener, socket_address, @sizeOf(linux.sockaddr.in))) != .SUCCESS)
-        return error.BindFailed;
-    if (linux.errno(linux.listen(listener, hello_capacity)) != .SUCCESS) return error.ListenFailed;
-    var address_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    if (linux.errno(linux.getsockname(listener, socket_address, &address_len)) != .SUCCESS or
-        address_len != @sizeOf(linux.sockaddr.in)) return error.AddressFailed;
-    return .{ .allocator = allocator, .terminal = terminal, .wake = try Terminal.ChildWake.open(terminal), .listener = listener, .address = address };
+/// Binds an explicit endpoint for a preexisting terminal.
+fn init(allocator: std.mem.Allocator, terminal: *Terminal, address: Socket.Endpoint) !Server {
+    var listener = try openListener(address);
+    errdefer listener.deinit();
+    return ownListener(allocator, terminal, listener);
+}
+
+/// Reserves the endpoint before launching a child.
+pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
+    return Socket.Listener.open(address, hello_capacity);
+}
+
+/// On success the server takes ownership; on error the caller retains it.
+pub fn ownListener(allocator: std.mem.Allocator, terminal: *Terminal, listener: Socket.Listener) !Server {
+    return .{ .allocator = allocator, .terminal = terminal, .wake = try Terminal.ChildWake.open(terminal), .listener = listener };
 }
 
 /// Releases the sockets and wake source, never the terminal.
 pub fn deinit(self: *Server) void {
     self.detach();
     for (&self.hellos) |*slot| closeHello(slot);
-    Tcp.close(self.listener);
+    self.listener.deinit();
     self.wake.deinit();
     self.* = undefined;
 }
 
 /// Result of one service turn, including a caller-owned shutdown wake.
 pub const Turn = enum { more, stop };
-
-/// Reports the actual bound IPv4 endpoint, including the port selected by the OS.
-pub fn endpoint(self: *const Server) std.Io.net.Ip4Address {
-    return .{ .bytes = @bitCast(self.address.addr), .port = std.mem.bigToNative(u16, self.address.port) };
-}
 
 /// Keeps the foreground process alive only while an attached watch has a final
 /// frame to send or await. An unresponsive watcher still has its turn deadline.
@@ -118,7 +106,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     var fds = [_]linux.pollfd{
         try self.terminal.pollMaster(),
         .{ .fd = self.wake.fd, .events = linux.POLL.IN },
-        .{ .fd = self.listener, .events = linux.POLL.IN },
+        .{ .fd = self.listener.fd, .events = linux.POLL.IN },
         .{ .fd = -1, .events = 0 },
         .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN },
     } ++ @as([hello_capacity]linux.pollfd, @splat(.{ .fd = -1, .events = 0 }));
@@ -169,7 +157,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
 
 fn peerWait(peer: *const Peer) !i32 {
     var wait: i32 = if (peer.phase == .watch_idle) -1 else try peer.deadline.remaining();
-    for ([_]?Tcp.Deadline{ peer.drive_read_until, peer.drive_receipt_until }) |maybe| {
+    for ([_]?Socket.Deadline{ peer.drive_read_until, peer.drive_receipt_until }) |maybe| {
         if (maybe) |deadline| {
             const remaining = try deadline.remaining();
             wait = if (wait < 0) remaining else @min(wait, remaining);
@@ -179,28 +167,32 @@ fn peerWait(peer: *const Peer) !i32 {
 }
 
 fn accept(self: *Server) !void {
-    const result = linux.accept4(self.listener, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+    const result = linux.accept4(self.listener.fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
     switch (linux.errno(result)) {
         .SUCCESS => {},
         .AGAIN, .INTR, .CONNABORTED => return,
         else => return error.AcceptFailed,
     }
     const fd: linux.fd_t = @intCast(result);
-    errdefer Tcp.close(fd);
+    errdefer Socket.close(fd);
+    if (self.listener.endpoint == .unix and !Socket.sameAccount(fd)) {
+        Socket.close(fd);
+        return;
+    }
     if (self.peer == null) {
         for (&self.hellos) |*slot| {
             if (slot.* != null) continue;
-            slot.* = .{ .fd = fd, .deadline = try Tcp.Deadline.start(turn_ms) };
+            slot.* = .{ .fd = fd, .deadline = try Socket.Deadline.start(turn_ms) };
             return;
         }
     }
-    Tcp.close(fd);
+    Socket.close(fd);
 }
 
 fn closeHello(slot: *?Hello) void {
     const hello = slot.* orelse return;
     slot.* = null;
-    Tcp.close(hello.fd);
+    Socket.close(hello.fd);
 }
 
 fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !void {
@@ -293,7 +285,7 @@ fn snapshot(self: *Server, attachment: u64) ![]u8 {
 }
 
 fn queueSnapshot(self: *Server, peer: *Peer) !void {
-    peer.deadline = try Tcp.Deadline.start(turn_ms);
+    peer.deadline = try Socket.Deadline.start(turn_ms);
     peer.frame = self.snapshot(peer.attachment) catch {
         self.detach();
         return;
@@ -373,7 +365,7 @@ fn readPeer(self: *Server, peer: *Peer) !void {
         .request_body => {
             // One admission point, only after the entire fenced frame is
             // received. Nothing incomplete reaches the terminal input slot.
-            peer.deadline = try Tcp.Deadline.start(turn_ms);
+            peer.deadline = try Socket.Deadline.start(turn_ms);
             const outcome: Wire.ControlResult = switch (peer.kind) {
                 .input => self.queueInput(buffer),
                 .resize => self.resize(Wire.Size.decode(buffer[0..@sizeOf(Wire.Size.Bytes)])),
@@ -406,7 +398,7 @@ fn readDrive(self: *Server, peer: *Peer) !void {
         },
     }
     if (peer.drive_read == .tag and peer.received == 0)
-        peer.drive_read_until = try Tcp.Deadline.start(turn_ms);
+        peer.drive_read_until = try Socket.Deadline.start(turn_ms);
     peer.received += count;
     if (peer.received < buffer.len) return;
     switch (peer.drive_read) {
@@ -439,7 +431,7 @@ fn readDrive(self: *Server, peer: *Peer) !void {
             peer.drive_read = .input_body;
         },
         .input_body => {
-            peer.drive_receipt_until = try Tcp.Deadline.start(turn_ms);
+            peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
             peer.result = self.queueInput(buffer).encode(peer.attachment);
             peer.drive_receipt = true;
             peer.drive_receipt_sent = 0;
@@ -521,14 +513,14 @@ fn writePeer(self: *Server, peer: *Peer) !void {
     self.allocator.free(peer.frame.?);
     peer.frame = null;
     peer.sent = 0;
-    peer.deadline = try Tcp.Deadline.start(turn_ms);
+    peer.deadline = try Socket.Deadline.start(turn_ms);
     peer.phase = if (peer.watch) .watch_ack else .request_header;
 }
 
 fn detach(self: *Server) void {
     if (self.peer) |peer| {
         if (peer.frame) |frame| self.allocator.free(frame);
-        Tcp.close(peer.fd);
+        Socket.close(peer.fd);
     }
     self.peer = null;
 }
@@ -559,20 +551,20 @@ test "loopback reconnect observes the same child after canonical progress while 
     const config = try Config.parse("return {listen={host='127.0.0.1',port=0}}");
     var loop = try Server.init(std.testing.allocator, &terminal, config.listen);
     defer loop.deinit();
-    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&loop.address.addr));
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &loop.listener.endpoint.tcp.bytes);
 
     try waitForRow(&loop, "before:");
     {
-        const invalid = try Tcp.connect(loop.endpoint());
-        defer Tcp.close(invalid);
+        const invalid = try Socket.connect(loop.listener.endpoint);
+        defer Socket.close(invalid);
         try stepTest(&loop);
         try sendTest(invalid, &.{ 'H', 'S', 7, 1 });
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
     }
     const before = blk: {
-        const first = try Tcp.connect(loop.endpoint());
-        defer Tcp.close(first);
+        const first = try Socket.connect(loop.listener.endpoint);
+        defer Socket.close(first);
         try stepTest(&loop);
         try sendTest(first, Wire.attach[0..2]);
         try stepTest(&loop);
@@ -609,8 +601,8 @@ test "loopback reconnect observes the same child after canonical progress while 
     try std.testing.expect(loop.peer == null);
     try std.testing.expect(terminal.child_exit == null);
 
-    const second = try Tcp.connect(loop.endpoint());
-    defer Tcp.close(second);
+    const second = try Socket.connect(loop.listener.endpoint);
+    defer Socket.close(second);
     try stepTest(&loop);
     try sendTest(second, &Wire.attach);
     const after = try receiveSnapshot(&loop, second);
@@ -645,14 +637,14 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
         .cols = 32,
     });
     defer terminal.deinit();
-    var server = try Server.init(std.testing.allocator, &terminal, .loopback(0));
+    var server = try Server.init(std.testing.allocator, &terminal, .{ .tcp = .loopback(0) });
     defer server.deinit();
 
     var empty: [hello_capacity]linux.fd_t = undefined;
     var opened: usize = 0;
-    defer for (empty[0..opened]) |fd| Tcp.close(fd);
+    defer for (empty[0..opened]) |fd| Socket.close(fd);
     for (&empty, 0..) |*fd, index| {
-        fd.* = try Tcp.connect(server.endpoint());
+        fd.* = try Socket.connect(server.listener.endpoint);
         opened += 1;
         try stepTest(&server);
         try std.testing.expect(server.hellos[index] != null);
@@ -660,8 +652,8 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     try std.testing.expect(server.peer == null);
     try std.testing.expectEqual(@as(u64, 0), server.last_attachment);
 
-    const overflow = try Tcp.connect(server.endpoint());
-    defer Tcp.close(overflow);
+    const overflow = try Socket.connect(server.listener.endpoint);
+    defer Socket.close(overflow);
     try stepTest(&server);
     try expectClosedTest(overflow);
 
@@ -672,8 +664,8 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     try expectClosedTest(empty[0]);
     try std.testing.expect(server.hellos[1] != null);
 
-    const watcher = try Tcp.connect(server.endpoint());
-    defer Tcp.close(watcher);
+    const watcher = try Socket.connect(server.listener.endpoint);
+    defer Socket.close(watcher);
     try stepTest(&server);
     try sendTest(watcher, Wire.watch[0..2]);
     try stepTest(&server);
@@ -687,8 +679,8 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
         try std.testing.expect(slot == null);
         try expectClosedTest(fd);
     }
-    const contender = try Tcp.connect(server.endpoint());
-    defer Tcp.close(contender);
+    const contender = try Socket.connect(server.listener.endpoint);
+    defer Socket.close(contender);
     try stepTest(&server);
     try expectClosedTest(contender);
     try std.testing.expectEqual(first.attachment, server.peer.?.attachment);
@@ -728,11 +720,11 @@ fn exerciseWatch(drive: bool) !void {
         .cols = 32,
     });
     defer terminal.deinit();
-    var server = try Server.init(std.testing.allocator, &terminal, .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 });
+    var server = try Server.init(std.testing.allocator, &terminal, .{ .tcp = .loopback(0) });
     defer server.deinit();
     try waitForRow(&server, "before:0");
-    const watcher = try Tcp.connect(server.endpoint());
-    defer Tcp.close(watcher);
+    const watcher = try Socket.connect(server.listener.endpoint);
+    defer Socket.close(watcher);
     try stepTest(&server);
     try sendTest(watcher, if (drive) &Wire.drive else &Wire.watch);
     const first = try receiveWatchHeader(&server, watcher);
