@@ -22,7 +22,12 @@ loop; only the PTY observes and reaps the child. Local input is a single
 4 KiB slot, ordered between older and newer VT replies. Resize prepares the
 VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 
-There is no listener, standalone client, release or deployment.
+`src/Loopback.zig` adds a single-peer integration test on an ephemeral
+`127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
+The first peer disconnects, local input advances the detached child, and a
+new TCP connection sees the newer row and the same child PID. The test admits
+no network input and chooses no product wire format. There is no installed
+resident, external listener, standalone client, release or deployment.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.

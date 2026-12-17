@@ -105,36 +105,16 @@ pub fn resize(self: *Terminal, rows: u16, cols: u16) ResizeError!void {
 /// SIGCHLD wakes the loop; only the PTY observes and reaps its child.
 pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
     if (self.output_closed) if (self.child_exit) |status| return status;
-    const master = try self.process.masterFd();
     const deadline = try monotonicTime() + @as(u64, timeout_ms) * std.time.ns_per_ms;
-    var mask = linux.sigemptyset();
-    linux.sigaddset(&mask, .CHLD);
-    var previous_mask: linux.sigset_t = undefined;
-    // Block after spawning so the child does not inherit our signal mask.
-    if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &previous_mask)) != .SUCCESS)
-        return error.SignalMaskFailed;
-    defer {
-        const restored = linux.sigprocmask(linux.SIG.SETMASK, &previous_mask, null);
-        std.debug.assert(linux.errno(restored) == .SUCCESS);
-    }
-    const opened = linux.signalfd(-1, &mask, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
-    if (linux.errno(opened) != .SUCCESS) return error.SignalFdFailed;
-    const child_signal: linux.fd_t = @intCast(opened);
-    defer {
-        const closed = linux.close(child_signal);
-        std.debug.assert(linux.errno(closed) == .SUCCESS);
-    }
-
-    // Account for an exit that raced registration, or happened between runs.
-    try self.observeChildExit();
+    var wake = try ChildWake.open(self);
+    defer wake.deinit();
     while (true) {
         if (self.output_closed) if (self.child_exit) |status| return status;
         const now = try monotonicTime();
         if (now >= deadline) return error.TimedOut;
-        const can_write = !self.write_closed and (self.input_end != 0 or self.emulator.replyBytes().len != 0);
         var fds = [_]linux.pollfd{
-            .{ .fd = if (self.output_closed) -1 else master, .events = linux.POLL.IN | (if (can_write) @as(i16, linux.POLL.OUT) else 0) },
-            .{ .fd = child_signal, .events = linux.POLL.IN },
+            try self.pollMaster(),
+            .{ .fd = wake.fd, .events = linux.POLL.IN },
         };
         const remaining_ms = (deadline - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
         const wait_ms: i32 = @intCast(@min(std.math.maxInt(i32), remaining_ms));
@@ -143,33 +123,89 @@ pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
             .INTR => continue,
             else => return error.PollFailed,
         }
-        const signal_events = fds[1].revents;
-        if (signal_events & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)
-            return error.SignalFdFailed;
-        if (signal_events & linux.POLL.IN != 0) {
-            var info: linux.signalfd_siginfo = undefined;
-            const bytes = std.mem.asBytes(&info);
-            const read = linux.read(child_signal, bytes.ptr, bytes.len);
-            switch (linux.errno(read)) {
-                .SUCCESS => if (read != bytes.len) return error.SignalFdFailed,
-                .INTR, .AGAIN => {},
-                else => return error.SignalFdFailed,
-            }
-            try self.observeChildExit();
-        }
-
-        const ready = fds[0].revents;
-        if (ready & linux.POLL.NVAL != 0) return error.InvalidMasterFd;
-        const hangup = ready & linux.POLL.HUP != 0;
-        // Like Howl App, retire the write side separately. Linux can report
-        // HUP while the final bytes remain readable on the master.
-        if (hangup) try self.closeWrite();
-        if (can_write and !self.write_closed and ready & linux.POLL.OUT != 0)
-            try self.writePending();
-        if (ready & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
-            try self.readOutput(ready & (linux.POLL.HUP | linux.POLL.ERR) != 0);
+        try wake.service(self, fds[1].revents);
+        try self.serviceMaster(fds[0].revents);
     }
 }
+
+/// Poll interest for one terminal. Stop watching the master after output EOF.
+pub fn pollMaster(self: *const Terminal) !linux.pollfd {
+    const wants_write = !self.write_closed and (self.input_end != 0 or self.emulator.replyBytes().len != 0);
+    return .{
+        .fd = if (self.output_closed) -1 else try self.process.masterFd(),
+        .events = linux.POLL.IN | (if (wants_write) @as(i16, linux.POLL.OUT) else 0),
+    };
+}
+
+/// Services at most one PTY write and one read for the supplied readiness.
+pub fn serviceMaster(self: *Terminal, ready: i16) !void {
+    if (ready & linux.POLL.NVAL != 0) return error.InvalidMasterFd;
+    const hangup = ready & linux.POLL.HUP != 0;
+    // HUP can close writes while the final bytes remain readable.
+    if (hangup) try self.closeWrite();
+    const wants_write = self.input_end != 0 or self.emulator.replyBytes().len != 0;
+    if (wants_write and !self.write_closed and ready & linux.POLL.OUT != 0)
+        try self.writePending();
+    if (ready & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
+        try self.readOutput(ready & (linux.POLL.HUP | linux.POLL.ERR) != 0);
+}
+
+/// Process signal wakeup for a single terminal on the sole Linux thread.
+/// The PTY, not the signal payload, is the authority for child status.
+pub const ChildWake = struct {
+    fd: linux.fd_t,
+    previous_mask: linux.sigset_t,
+
+    /// Opens after spawning, so the child never inherits this signal mask.
+    pub fn open(terminal: *Terminal) !ChildWake {
+        var mask = linux.sigemptyset();
+        linux.sigaddset(&mask, .CHLD);
+        var previous_mask: linux.sigset_t = undefined;
+        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &previous_mask)) != .SUCCESS)
+            return error.SignalMaskFailed;
+        errdefer restoreMask(&previous_mask);
+        const opened = linux.signalfd(-1, &mask, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
+        if (linux.errno(opened) != .SUCCESS) return error.SignalFdFailed;
+        const fd: linux.fd_t = @intCast(opened);
+        errdefer closeFd(fd);
+        // Account for any exit that raced registration.
+        try terminal.observeChildExit();
+        return .{ .fd = fd, .previous_mask = previous_mask };
+    }
+
+    /// Closes the wake descriptor and restores the calling thread's mask.
+    pub fn deinit(self: *ChildWake) void {
+        closeFd(self.fd);
+        restoreMask(&self.previous_mask);
+        self.* = undefined;
+    }
+
+    /// Consumes a signal wake, then asks the PTY about its child.
+    pub fn service(self: *const ChildWake, terminal: *Terminal, ready: i16) !void {
+        if (ready & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)
+            return error.SignalFdFailed;
+        if (ready & linux.POLL.IN == 0) return;
+        var info: linux.signalfd_siginfo = undefined;
+        const bytes = std.mem.asBytes(&info);
+        const read = linux.read(self.fd, bytes.ptr, bytes.len);
+        switch (linux.errno(read)) {
+            .SUCCESS => if (read != bytes.len) return error.SignalFdFailed,
+            .INTR, .AGAIN => {},
+            else => return error.SignalFdFailed,
+        }
+        try terminal.observeChildExit();
+    }
+
+    fn restoreMask(mask: *const linux.sigset_t) void {
+        const restored = linux.sigprocmask(linux.SIG.SETMASK, mask, null);
+        std.debug.assert(linux.errno(restored) == .SUCCESS);
+    }
+
+    fn closeFd(fd: linux.fd_t) void {
+        const closed = linux.close(fd);
+        std.debug.assert(linux.errno(closed) == .SUCCESS);
+    }
+};
 
 fn observeChildExit(self: *Terminal) !void {
     if (self.child_exit != null) return;
