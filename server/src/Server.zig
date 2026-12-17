@@ -1,5 +1,4 @@
-//! Single-terminal TCP server for the reconnect qualification. The peer only borrows a terminal:
-//! one attachment can receive a snapshot and submit one control request.
+//! Owns sessions and their terminals. The foreground wire loop currently serves one terminal.
 const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
@@ -46,7 +45,90 @@ comptime {
     std.debug.assert(Wire.max_input_bytes <= Terminal.max_input_bytes);
 }
 
+const max_sessions = 16;
+const max_terminals_per_session = 16;
+
+const Session = struct {
+    name: Socket.SessionName,
+    terminals: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        name: Socket.SessionName,
+        terminal: *Terminal,
+
+        fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+            self.terminal.deinit();
+            allocator.destroy(self.terminal);
+        }
+    };
+
+    fn find(self: *const Session, name: []const u8) ?*Terminal {
+        for (self.terminals.items) |*entry| {
+            if (std.mem.eql(u8, entry.name.slice(), name)) return entry.terminal;
+        }
+        return null;
+    }
+
+    fn start(self: *Session, allocator: std.mem.Allocator, name: Socket.SessionName, options: Terminal.StartOptions) !*Terminal {
+        if (self.find(name.slice()) != null) return error.TerminalNameOccupied;
+        if (self.terminals.items.len == max_terminals_per_session) return error.TerminalLimit;
+        try self.terminals.ensureUnusedCapacity(allocator, 1);
+        // PTY and VT storage must not move when the session index grows.
+        const terminal = try allocator.create(Terminal);
+        errdefer allocator.destroy(terminal);
+        try terminal.start(allocator, options);
+        self.terminals.appendAssumeCapacity(.{ .name = name, .terminal = terminal });
+        return terminal;
+    }
+
+    fn remove(self: *Session, allocator: std.mem.Allocator, name: []const u8) bool {
+        for (self.terminals.items, 0..) |*entry, index| {
+            if (!std.mem.eql(u8, entry.name.slice(), name)) continue;
+            self.terminals.swapRemove(index).deinit(allocator);
+            return true;
+        }
+        return false;
+    }
+
+    fn deinit(self: *Session, allocator: std.mem.Allocator) void {
+        for (self.terminals.items) |entry| entry.deinit(allocator);
+        self.terminals.deinit(allocator);
+    }
+};
+
+const Sessions = struct {
+    items: std.ArrayList(Session) = .empty,
+
+    fn find(self: *const Sessions, name: []const u8) ?usize {
+        for (self.items.items, 0..) |*session, index| {
+            if (std.mem.eql(u8, session.name.slice(), name)) return index;
+        }
+        return null;
+    }
+
+    fn create(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName) !*Session {
+        if (self.find(name.slice()) != null) return error.SessionNameOccupied;
+        if (self.items.items.len == max_sessions) return error.SessionLimit;
+        try self.items.append(allocator, .{ .name = name });
+        return &self.items.items[self.items.items.len - 1];
+    }
+
+    fn remove(self: *Sessions, allocator: std.mem.Allocator, name: []const u8) bool {
+        const index = self.find(name) orelse return false;
+        var session = self.items.swapRemove(index);
+        session.deinit(allocator);
+        return true;
+    }
+
+    fn deinit(self: *Sessions, allocator: std.mem.Allocator) void {
+        for (self.items.items) |*session| session.deinit(allocator);
+        self.items.deinit(allocator);
+    }
+};
+
 allocator: std.mem.Allocator,
+sessions: Sessions,
+// Borrowed from the owned model for the current single-terminal wire loop.
 terminal: *Terminal,
 wake: Terminal.ChildWake,
 listener: Socket.Listener,
@@ -55,11 +137,10 @@ peer: ?Peer = null,
 last_attachment: u64 = 0,
 named_management: bool = false,
 
-/// Binds an explicit endpoint for a preexisting terminal.
-fn init(allocator: std.mem.Allocator, terminal: *Terminal, address: Socket.Endpoint) !Server {
+fn initTest(allocator: std.mem.Allocator, address: Socket.Endpoint, options: Terminal.StartOptions) !Server {
     var listener = try openListener(address);
     errdefer listener.deinit();
-    return ownListener(allocator, terminal, listener);
+    return ownListener(allocator, listener, try Socket.SessionName.parse("test"), options);
 }
 
 /// Reserves the endpoint before launching a child.
@@ -67,17 +148,23 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
     return Socket.Listener.open(address, hello_capacity);
 }
 
-/// On success the server takes ownership; on error the caller retains it.
-pub fn ownListener(allocator: std.mem.Allocator, terminal: *Terminal, listener: Socket.Listener) !Server {
-    return .{ .allocator = allocator, .terminal = terminal, .wake = try Terminal.ChildWake.open(terminal), .listener = listener };
+/// On success, owns the listener and the bootstrap session's terminal.
+pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions) !Server {
+    var sessions: Sessions = .{};
+    errdefer sessions.deinit(allocator);
+    const session = try sessions.create(allocator, session_name);
+    const terminal = try session.start(allocator, try Socket.SessionName.parse("main"), options);
+    const wake = try Terminal.ChildWake.open(terminal);
+    return .{ .allocator = allocator, .sessions = sessions, .terminal = terminal, .wake = wake, .listener = listener };
 }
 
-/// Releases the sockets and wake source, never the terminal.
+/// Releases attachment, listener and wake owners before the session tree.
 pub fn deinit(self: *Server) void {
     self.detach();
     for (&self.hellos) |*slot| closeHello(slot);
     self.listener.deinit();
     self.wake.deinit();
+    self.sessions.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -543,9 +630,51 @@ fn detach(self: *Server) void {
     self.peer = null;
 }
 
+test "sessions own separate terminal names and release only the selected children" {
+    const allocator = std.testing.allocator;
+    var sessions: Sessions = .{};
+    defer sessions.deinit(allocator);
+    const work = try Socket.SessionName.parse("work");
+    const lab = try Socket.SessionName.parse("lab");
+    const main = try Socket.SessionName.parse("main");
+    const extra = try Socket.SessionName.parse("extra");
+    const command: Terminal.StartOptions = .{
+        .executable = "/usr/bin/bash",
+        .arguments = &.{ "--noprofile", "--norc", "-c", "IFS= read -r line; [[ $line == done ]] || exit 90; exit 7" },
+        .environment = .empty,
+        .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
+        .rows = 3,
+        .cols = 32,
+    };
+    const first = try sessions.create(allocator, work);
+    const stop_me = try first.start(allocator, main, command);
+    const sibling = try first.start(allocator, extra, command);
+    try std.testing.expectError(error.TerminalNameOccupied, first.start(allocator, main, command));
+    const second = try sessions.create(allocator, lab);
+    const independent = try second.start(allocator, main, command);
+    try std.testing.expectError(error.SessionNameOccupied, sessions.create(allocator, work));
+    try std.testing.expect(stop_me != independent and sibling != independent);
+
+    // Growth can move index records but never moves a live PTY or VT.
+    try sessions.items.ensureTotalCapacity(allocator, max_sessions);
+    const current = &sessions.items.items[sessions.find(work.slice()).?];
+    try current.terminals.ensureTotalCapacity(allocator, max_terminals_per_session);
+    try std.testing.expectEqual(sibling, current.find(extra.slice()).?);
+    try std.testing.expect(current.remove(allocator, main.slice()));
+    try std.testing.expect(current.find(main.slice()) == null);
+    try sibling.queueInput("done\n");
+    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try sibling.runUntilExit(2000));
+
+    try std.testing.expect(sessions.remove(allocator, work.slice()));
+    try std.testing.expect(sessions.find(work.slice()) == null);
+    try std.testing.expectEqual(independent, sessions.items.items[sessions.find(lab.slice()).?].find(main.slice()).?);
+    try independent.queueInput("done\n");
+    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try independent.runUntilExit(2000));
+}
+
 test "loopback reconnect observes the same child after canonical progress while detached" {
-    var terminal: Terminal = undefined;
-    try terminal.start(std.testing.allocator, .{
+    const config = try Config.parse("return {listen={host='127.0.0.1',port=0}}");
+    var loop = try Server.initTest(std.testing.allocator, config.listen, .{
         .executable = "/usr/bin/bash",
         .arguments = &.{
             "--noprofile", "--norc", "-c",
@@ -564,11 +693,8 @@ test "loopback reconnect observes the same child after canonical progress while 
         .rows = 3,
         .cols = 32,
     });
-    defer terminal.deinit();
-
-    const config = try Config.parse("return {listen={host='127.0.0.1',port=0}}");
-    var loop = try Server.init(std.testing.allocator, &terminal, config.listen);
     defer loop.deinit();
+    const terminal = loop.terminal;
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &loop.listener.endpoint.tcp.bytes);
 
     try waitForRow(&loop, "before:");
@@ -645,8 +771,7 @@ test "loopback reconnect observes the same child after canonical progress while 
 }
 
 test "empty connects cannot claim the attachment; hello slots are bounded and expire" {
-    var terminal: Terminal = undefined;
-    try terminal.start(std.testing.allocator, .{
+    var server = try Server.initTest(std.testing.allocator, .{ .tcp = .loopback(0) }, .{
         .executable = "/usr/bin/bash",
         .arguments = &.{ "--noprofile", "--norc", "-c", "IFS= read -r unused" },
         .environment = .empty,
@@ -654,8 +779,6 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
         .rows = 3,
         .cols = 32,
     });
-    defer terminal.deinit();
-    var server = try Server.init(std.testing.allocator, &terminal, .{ .tcp = .loopback(0) });
     defer server.deinit();
 
     var empty: [hello_capacity]linux.fd_t = undefined;
@@ -718,8 +841,7 @@ test "duplex receives two input receipts before acknowledging the pending view" 
 }
 
 fn exerciseWatch(drive: bool) !void {
-    var terminal: Terminal = undefined;
-    try terminal.start(std.testing.allocator, .{
+    var server = try Server.initTest(std.testing.allocator, .{ .tcp = .loopback(0) }, .{
         .executable = "/usr/bin/bash",
         .arguments = &.{
             "--noprofile", "--norc", "-c",
@@ -737,9 +859,8 @@ fn exerciseWatch(drive: bool) !void {
         .rows = 3,
         .cols = 32,
     });
-    defer terminal.deinit();
-    var server = try Server.init(std.testing.allocator, &terminal, .{ .tcp = .loopback(0) });
     defer server.deinit();
+    const terminal = server.terminal;
     try waitForRow(&server, "before:0");
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);

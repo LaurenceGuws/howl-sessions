@@ -3,7 +3,6 @@ const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
 const linux = std.os.linux;
-const Terminal = @import("Terminal.zig");
 const Server = @import("Server.zig");
 const Config = @import("Config.zig");
 const Socket = @import("Socket.zig");
@@ -90,11 +89,11 @@ test {
 fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
     if ((config_path == null) == (name == null)) return error.ExactEndpointSelectionRequired;
-    const endpoint: Socket.Endpoint = if (name) |value| named: {
-        const parsed = try Socket.SessionName.parse(value);
+    const session_name = try Socket.SessionName.parse(name orelse "default");
+    const endpoint: Socket.Endpoint = if (name != null) named: {
         const directory = try Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), true);
         defer directory.deinit();
-        break :named .{ .unix = try directory.endpoint(parsed) };
+        break :named .{ .unix = try directory.endpoint(session_name) };
     } else (try Config.read(init.io, config_path.?)).listen;
     // Only the Unix endpoint authenticates the account. TCP stays a loopback development transport.
     if (endpoint == .tcp and endpoint.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
@@ -104,8 +103,7 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ar
     defer if (!transferred) listener.deinit();
     var shutdown = try Shutdown.open();
     defer shutdown.deinit();
-    var terminal: Terminal = undefined;
-    try terminal.start(init.gpa, .{
+    var server = try Server.ownListener(init.gpa, listener, session_name, .{
         .executable = argv[0],
         .arguments = argv[1..],
         .environment = init.minimal.environ,
@@ -113,11 +111,9 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ar
         .rows = 24,
         .cols = 80,
     });
-    defer terminal.deinit();
-
-    var server = try Server.ownListener(init.gpa, &terminal, listener);
     transferred = true;
     defer server.deinit();
+    const terminal = server.terminal;
     server.named_management = name != null;
     switch (server.listener.endpoint) {
         .tcp => |address| try out.print("listening {f}\n", .{address}),

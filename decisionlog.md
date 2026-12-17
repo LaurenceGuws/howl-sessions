@@ -231,3 +231,13 @@ messages on same-account named sockets without claiming that lane.
 Explicit stop preserves the separate shutdown path from peer disconnect.
 No PID-file signalling, detached daemon manager, TCP management,
 automatic stale reclamation, or restart persistence is introduced.
+
+## Separate the ownership hierarchy from attachment
+
+Client endpoint selection, server session ownership, and PTY/VT ownership
+are separate. The server owns a bounded session collection, with bounded
+terminal collections scoped to each session. Terminals keep their address
+when an index grows. The existing foreground wire loop borrows the one
+bootstrap terminal from that model; it does not advertise multi-terminal
+service or restart persistence. Keep client endpoint config independent of
+session and terminal selection.
