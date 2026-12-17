@@ -247,10 +247,10 @@ test "loopback reconnect observes the same child after canonical progress while 
             "--noprofile", "--norc", "-c",
             \\set -eu
             \\/usr/bin/stty -echo
-            \\printf 'before:%s;' "$$"
+            \\printf 'before:%s;\033[2;3H界\033[2;6Hé\033[3;1Hend\033[2;7H' "$$"
             \\IFS= read -r advance
             \\[[ $advance == advance ]] || exit 90
-            \\printf '\r\033[2Kafter:%s;' "$$"
+            \\printf '\033[1;1H\033[2Kafter:%s;\033[2;7H' "$$"
             \\IFS= read -r finish
             \\[[ $finish == finish ]] || exit 91
             \\exit 7
@@ -338,12 +338,40 @@ fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !TestSnapshot {
     defer allocator.free(body);
     try receiveTest(loop, fd, body);
     try Wire.validate(header, body);
+    const view = loop.terminal.observation().semanticView(0);
+    try std.testing.expectEqual(view.cursor_row, header.cursor_row);
+    try std.testing.expectEqual(view.cursor_col, header.cursor_col);
+    try std.testing.expectEqual(view.cursor_visible, header.cursor_visible);
+    try std.testing.expectEqual(@as(u16, 1), header.cursor_row);
+    try std.testing.expectEqual(@as(u16, 6), header.cursor_col);
     var cells: Wire.Cells = .{ .remaining = body };
     var row: [32]u8 = @splat(' ');
-    for (&row) |*byte| switch (try cells.next()) {
-        .text => |text| byte.* = text[0],
-        .blank, .continuation => {},
+    for (0..header.rows) |r| for (0..header.cols) |c| {
+        const decoded = try cells.next();
+        const canonical = view.cellInfoAt(@intCast(r), @intCast(c));
+        if (canonical.x != 0 or canonical.y != 0) {
+            try std.testing.expect(decoded == .continuation);
+        } else if (canonical.codepoint == 0) {
+            try std.testing.expect(decoded == .blank);
+        } else {
+            try std.testing.expect(decoded == .text);
+            var expected: [24]u21 = undefined;
+            const scalars = view.cellScalarsAt(@intCast(r), @intCast(c), &expected);
+            const utf8 = try std.unicode.Utf8View.init(decoded.text);
+            var actual = utf8.iterator();
+            for (scalars) |scalar| try std.testing.expectEqual(@as(?u21, scalar), actual.nextCodepoint());
+            try std.testing.expectEqual(@as(?u21, null), actual.nextCodepoint());
+            if (r == 0) row[c] = decoded.text[0];
+        }
+        if (r == 1) switch (c) {
+            0, 1, 4, 6, 31 => try std.testing.expect(decoded == .blank),
+            2 => try std.testing.expectEqualStrings("界", decoded.text),
+            3 => try std.testing.expect(decoded == .continuation),
+            5 => try std.testing.expectEqualStrings("é", decoded.text),
+            else => {},
+        };
     };
+    try std.testing.expectEqual(@as(usize, 0), cells.remaining.len);
     return .{ .attachment = header.attachment, .revision = header.revision, .row = row };
 }
 
@@ -376,7 +404,7 @@ fn waitForRow(loop: *Server, prefix: []const u8) !void {
             }
         }
         if (match) for (prefix.len..32) |index| {
-            if (view.cellAt(0, @intCast(index)) == ';') return;
+            if (view.cellAt(0, @intCast(index)) == ';' and view.cursor_row == 1 and view.cursor_col == 6) return;
         };
         try stepTest(loop);
     }
