@@ -6,12 +6,21 @@ server=$1 cli=$2
 mkdir -p .zig-cache
 fixture_dir=$(mktemp -d .zig-cache/session-smoke.XXXXXXXX)
 pid=
+alpha=
+beta=
+driver=
 cleanup() {
-    if [[ -n $pid ]]; then
-        kill -TERM "$pid" 2>/dev/null || :
-        wait "$pid" || :
-    fi
+    local job
+    for job in "$driver" "$alpha" "$beta" "$pid"; do
+        if [[ -n $job ]]; then
+            kill -TERM "$job" 2>/dev/null || :
+            wait "$job" || :
+        fi
+    done
     rm -f -- "$fixture_dir/private/session.sock" "$fixture_dir/config.lua" "$fixture_dir/routes.lua"
+    rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/input" \
+        "$fixture_dir/private/howl-sessions/alpha.sock" "$fixture_dir/private/howl-sessions/beta.sock"
+    rmdir -- "$fixture_dir/private/howl-sessions" 2>/dev/null || :
     rmdir -- "$fixture_dir/private" "$fixture_dir"
 }
 trap cleanup EXIT
@@ -46,6 +55,16 @@ pid=$routed_fixture_PID
 read -r -t 5 listening endpoint <&"${routed_fixture[0]}"
 [[ $listening == listening && $endpoint == 127.0.0.1:* ]]
 port="${endpoint##*:}"
+
+# The TCP development endpoint must not accept the named Unix stop hello.
+exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
+printf 'HS\x06\x0a' >&"$dev_fd"
+if IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd"; then
+    echo 'TCP unexpectedly acknowledged local stop' >&2
+    exit 1
+fi
+exec {dev_fd}>&-
+
 printf 'return { transports={loop={kind="direct"}}, routes={["lab/session"]={transport="loop",destination_host="127.0.0.1",destination_port=%s}} }\n' "$port" > "$fixture_dir/routes.lua"
 
 status=0
@@ -57,3 +76,72 @@ status=0
 wait "$pid" || status=$?
 pid=
 [[ $status == 8 ]]
+
+pid=
+export XDG_RUNTIME_DIR="/proc/$BASHPID/fd/$dir_fd/private"
+[[ -z $("$cli" list) ]]
+terminal_program='printf "%s pid=%s ready\n" "$1" "$BASHPID"; while IFS= read -r line; do if [[ $line == finish ]]; then exit 9; fi; printf "%s pid=%s value=%s\n" "$1" "$BASHPID" "$line"; done'
+timeout -k 3 30 "$server" --name alpha -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ alpha >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+timeout -k 3 30 "$server" --name beta -- /usr/bin/bash --noprofile --norc -c "$terminal_program" _ beta >"$fixture_dir/beta.log" 2>&1 &
+beta=$!
+
+wait_for_text() {
+    local path=$1 pattern=$2
+    local walk
+    for ((walk=0; walk<120; walk++)); do
+        if grep -Eq -- "$pattern" "$path" 2>/dev/null; then return; fi
+        sleep .025
+    done
+    sed -n '1,16p' "$path" >&2
+    return 1
+}
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+wait_for_text "$fixture_dir/beta.log" '^listening unix:'
+[[ $("$cli" list) == $'alpha\trunning\nbeta\trunning' ]]
+[[ $(stat -c '%a:%u' "$XDG_RUNTIME_DIR/howl-sessions") == "700:$UID" ]]
+[[ $(stat -c '%a:%u' "$XDG_RUNTIME_DIR/howl-sessions/alpha.sock") == "600:$UID" ]]
+
+status=0
+output=$("$server" --name alpha -- /path/that/must/not/start 2>&1) || status=$?
+[[ $status == 1 && $output == *"pathname already exists"* ]]
+status=0
+output=$("$server" --name ../escape -- /path/that/must/not/start 2>&1) || status=$?
+[[ $status == 2 && $output == *"character local name"* ]]
+
+mkfifo -- "$fixture_dir/input"
+exec {drive_input}<>"$fixture_dir/input"
+"$cli" attach session alpha --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+driver=$!
+wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ ready'
+alpha_identity=$(grep -Eo 'alpha pid=[0-9]+' "$fixture_dir/drive.log" | head -1)
+printf '%s\n' first >&"$drive_input"
+wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
+[[ $("$cli" list) == $'alpha\trunning\nbeta\trunning' ]]
+
+kill -TERM "$driver"
+status=0
+wait "$driver" || status=$?
+driver=
+[[ $status == 143 ]]
+output=$(timeout 5 "$cli" attach session alpha)
+[[ $output == *"$alpha_identity value=first"* && $output != *"beta pid="* ]]
+
+"$cli" attach session alpha --watch >"$fixture_dir/drive.log" 2>&1 &
+driver=$!
+wait_for_text "$fixture_dir/drive.log" 'alpha pid=[0-9]+ value=first'
+[[ $("$cli" stop alpha) == 'alpha: stop accepted' ]]
+wait "$alpha"
+alpha=
+wait "$driver"
+driver=
+[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/alpha.sock" ]]
+[[ $("$cli" list) == $'beta\trunning' ]]
+output=$(timeout 5 "$cli" attach session beta --input $'finish\n')
+[[ $output == *"beta pid="* && $output == *"input queued"* ]]
+status=0
+wait "$beta" || status=$?
+beta=
+[[ $status == 9 && -z $("$cli" list) ]]
+exec {drive_input}>&-
+echo 'named lifecycle: two children, detach/reattach same PID, stop with a watcher, surviving peer exits 9'

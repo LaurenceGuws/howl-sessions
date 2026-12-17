@@ -9,6 +9,12 @@ pub const snapshot_tag = [4]u8{ 'H', 'S', 6, 2 };
 pub const watch = [4]u8{ 'H', 'S', 6, 6 };
 /// Requests watch credit and a separate input-admission lane on one socket.
 pub const drive = [4]u8{ 'H', 'S', 6, 8 };
+/// Local named-session management uses a separate hello, not an attachment.
+pub const manage_status = [4]u8{ 'H', 'S', 6, 9 };
+/// Stops only the named server on the authenticated Unix connection.
+pub const manage_stop = [4]u8{ 'H', 'S', 6, 10 };
+/// One receipt; for stop it means the request was accepted.
+pub const manage_ack = [4]u8{ 'H', 'S', 6, 11 };
 /// Tags used to choose the next bounded message length on a drive socket.
 pub const seen_tag = [4]u8{ 'H', 'S', 6, 7 };
 /// One receipt identifying the exact attachment and displayed revision.

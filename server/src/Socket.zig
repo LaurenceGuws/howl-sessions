@@ -38,18 +38,23 @@ pub const Path = struct {
 
     fn openParent(self: *const Path) !linux.fd_t {
         const parent = std.fs.path.dirname(self.slice()) orelse return error.InvalidSocketPath;
-        const fd = try std.posix.openat(linux.AT.FDCWD, parent, .{
-            .ACCMODE = .RDONLY,
-            .DIRECTORY = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        }, 0);
-        errdefer close(fd);
-        const info = try stat(fd, "", linux.AT.EMPTY_PATH);
-        if (info.uid != linux.geteuid() or info.mode & 0o077 != 0) return error.SocketDirectoryNotPrivate;
-        return fd;
+        return openPrivateDirectory(linux.AT.FDCWD, parent);
     }
 };
+
+/// Opens an owner-private directory without following its final component.
+pub fn openPrivateDirectory(parent: linux.fd_t, name: []const u8) !linux.fd_t {
+    const fd = try std.posix.openat(parent, name, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0);
+    errdefer close(fd);
+    const info = try stat(fd, "", linux.AT.EMPTY_PATH);
+    if (info.uid != linux.geteuid() or info.mode & 0o077 != 0) return error.SocketDirectoryNotPrivate;
+    return fd;
+}
 
 fn stat(dir: linux.fd_t, name: [:0]const u8, flags: u32) !linux.Statx {
     var info: linux.Statx = undefined;

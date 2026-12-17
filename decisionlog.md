@@ -220,3 +220,14 @@ descriptor and, for SSH, the owned OpenSSH process. No loopback proxy or
 Hopward resident is involved. Direct TCP, private Unix, and operator-created
 StreamLocal forwarding remain independent paths. OpenSSH -W carries TCP only
 and does not change server authentication or listener admission.
+
+## First named local lifecycle
+
+Name a foreground server in a private per-account runtime directory and
+use its exact Unix socket as the registry. The listener is reserved before
+launching the child. The server owns the child and socket; attach only
+borrows a view/input lane. List and stop exchange bounded management
+messages on same-account named sockets without claiming that lane.
+Explicit stop preserves the separate shutdown path from peer disconnect.
+No PID-file signalling, detached daemon manager, TCP management,
+automatic stale reclamation, or restart persistence is introduced.

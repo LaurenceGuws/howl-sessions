@@ -4,15 +4,23 @@ const linux = std.os.linux;
 const Terminal = @import("Terminal.zig");
 const Server = @import("Server.zig");
 const Config = @import("Config.zig");
+const Named = @import("Named.zig");
+const Socket = @import("Socket.zig");
 
-/// Runs one explicit config and argv, returning the child's shell exit status.
-pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
+/// Runs one explicit config or local name and argv, returning the child's shell exit status.
+pub fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
-    const config = try Config.read(init.io, config_path);
+    if ((config_path == null) == (name == null)) return error.ExactEndpointSelectionRequired;
+    const endpoint: Socket.Endpoint = if (name) |value| named: {
+        const parsed = try Named.Name.parse(value);
+        const directory = try Named.Directory.open(init.environ_map.get("XDG_RUNTIME_DIR"), true);
+        defer directory.close();
+        break :named .{ .unix = try directory.endpoint(parsed) };
+    } else (try Config.read(init.io, config_path.?)).listen;
     // Only the Unix endpoint authenticates the account. TCP stays a loopback development transport.
-    if (config.listen == .tcp and config.listen.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
+    if (endpoint == .tcp and endpoint.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
 
-    var listener = try Server.openListener(config.listen);
+    var listener = try Server.openListener(endpoint);
     var transferred = false;
     defer if (!transferred) listener.deinit();
     var shutdown = try Shutdown.open();
@@ -31,6 +39,7 @@ pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []co
     var server = try Server.ownListener(init.gpa, &terminal, listener);
     transferred = true;
     defer server.deinit();
+    server.named_management = name != null;
     switch (server.listener.endpoint) {
         .tcp => |address| try out.print("listening {f}\n", .{address}),
         .unix => |path| try out.print("listening unix:{s}\n", .{path.slice()}),
@@ -43,8 +52,11 @@ pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []co
                 .signal => |signal| 128 +| signal,
             };
         };
-        if (try server.step(-1, shutdown.read_fd) == .stop)
-            return 128 +| try shutdown.readSignal();
+        switch (try server.step(-1, shutdown.read_fd)) {
+            .more => {},
+            .stop => return 128 +| try shutdown.readSignal(),
+            .retire => return 0,
+        }
     }
 }
 

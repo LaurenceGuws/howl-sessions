@@ -3,6 +3,8 @@ const std = @import("std");
 const linux = std.os.linux;
 /// Stream endpoints accepted by the client.
 pub const Socket = @import("Socket.zig");
+/// Local named-session directory and validated names.
+pub const Named = @import("Named.zig");
 /// Message types used by hosts that implement duplex display and input.
 pub const Wire = @import("Wire.zig");
 
@@ -120,6 +122,20 @@ pub fn connect(endpoint: Socket.Endpoint, deadline: Socket.Deadline) !linux.fd_t
 
     if (endpoint == .unix and !Socket.sameAccount(fd)) return error.SocketPeerNotOwner;
     return fd;
+}
+
+/// Probes a local named session or requests graceful stop without attaching.
+pub fn manage(path: Socket.Path, stop: bool, deadline: Socket.Deadline) !void {
+    const fd = try connect(.{ .unix = path }, deadline);
+    defer Socket.close(fd);
+    try writeAll(fd, deadline, if (stop) &Wire.manage_stop else &Wire.manage_status);
+    var receipt: [Wire.manage_ack.len]u8 = undefined;
+    readAll(fd, deadline, &receipt) catch |err| {
+        if (stop) return error.StopOutcomeUnknown;
+        return err;
+    };
+    if (!std.mem.eql(u8, &receipt, &Wire.manage_ack))
+        return if (stop) error.StopOutcomeUnknown else error.InvalidManagementReply;
 }
 
 fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {

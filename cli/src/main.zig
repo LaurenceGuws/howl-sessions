@@ -3,8 +3,9 @@ const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
 const Attach = @import("Attach.zig");
+const Local = @import("Local.zig");
 
-const Action = enum { attach, attach_route, attach_socket, completion };
+const Action = enum { attach, attach_route, attach_socket, attach_session, list, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -17,6 +18,8 @@ const attach_relations: []const cli.Relation = &.{
     .{ .kind = .conflicts, .option = "drive", .other = "input" },
     .{ .kind = .conflicts, .option = "drive", .other = "resize" },
 };
+
+const name_argument: cli.Argument = .{ .name = "NAME", .description = "Local session name" };
 
 const host_commands = [_]G.Command{ .{
     .name = "attach",
@@ -68,7 +71,27 @@ const host_commands = [_]G.Command{ .{
         .delimiter = .forbidden,
         .help_standalone = true,
         .arguments = &.{.{ .name = "PATH", .description = "Absolute Unix socket pathname" }},
+    }, .{
+        .name = "session",
+        .description = "Attach by local session name",
+        .action = .attach_session,
+        .delimiter = .forbidden,
+        .help_standalone = true,
+        .arguments = &.{name_argument},
     } },
+}, .{
+    .name = "list",
+    .description = "List private local sessions and their readiness",
+    .action = .list,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+}, .{
+    .name = "stop",
+    .description = "Request shutdown of one private local session",
+    .action = .stop,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .arguments = &.{name_argument},
 }, .{
     .name = "completion",
     .description = "Generate a sourceable shell completion script",
@@ -119,7 +142,7 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .attach_route, .attach_socket => {
+                .attach, .attach_route, .attach_socket, .attach_session => {
                     const address: Attach.Address = switch (call.action) {
                         .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },
                         .attach_route => .{ .route = .{
@@ -131,6 +154,7 @@ pub fn main(init: std.process.Init) !u8 {
                             .ssh_config = if (call.option("ssh-config")) |value| value.text else null,
                         } },
                         .attach_socket => .{ .unix = call.argument(0).?.text },
+                        .attach_session => .{ .local = call.argument(0).?.text },
                         else => return 2,
                     };
                     Attach.attach(
@@ -143,6 +167,8 @@ pub fn main(init: std.process.Init) !u8 {
                         writer,
                     ) catch |err| {
                         const message = switch (err) {
+                            error.InvalidSessionName => "invalid local session name",
+                            error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
                             error.RouteUnknown => "Hopward does not know that route",
                             error.InvalidRouteConfig => "invalid or unsupported Lua route configuration",
                             error.InvalidPort => "port must be 1 through 65535",
@@ -165,6 +191,21 @@ pub fn main(init: std.process.Init) !u8 {
                             error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath => 2,
                             else => 1,
                         };
+                    };
+                },
+                .list, .stop => {
+                    const outcome = if (call.action == .list)
+                        Local.list(init, writer)
+                    else
+                        Local.stop(init, call.argument(0).?.text, writer);
+                    outcome catch |err| {
+                        try reportError(init, @tagName(call.action), switch (err) {
+                            error.InvalidSessionName => "invalid local session name",
+                            error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
+                            error.StopOutcomeUnknown => "shutdown acknowledgment missing; check list before retrying",
+                            else => @errorName(err),
+                        });
+                        return if (err == error.InvalidSessionName) 2 else 1;
                     };
                 },
                 .completion => switch (call.argument(0).?.asEnum(Shell).?) {

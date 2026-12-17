@@ -53,6 +53,7 @@ listener: Socket.Listener,
 hellos: [hello_capacity]?Hello = @splat(null),
 peer: ?Peer = null,
 last_attachment: u64 = 0,
+named_management: bool = false,
 
 /// Binds an explicit endpoint for a preexisting terminal.
 fn init(allocator: std.mem.Allocator, terminal: *Terminal, address: Socket.Endpoint) !Server {
@@ -81,7 +82,7 @@ pub fn deinit(self: *Server) void {
 }
 
 /// Result of one service turn, including a caller-owned shutdown wake.
-pub const Turn = enum { more, stop };
+pub const Turn = enum { more, stop, retire };
 
 /// Keeps the foreground process alive only while an attached watch has a final
 /// frame to send or await. An unresponsive watcher still has its turn deadline.
@@ -146,7 +147,9 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         self.detach();
     };
     try self.servicePeer(fds[3].revents);
-    for (&self.hellos, hello_fds) |*slot, observed| try self.serviceHello(slot, observed.revents);
+    for (&self.hellos, hello_fds) |*slot, observed| {
+        if (try self.serviceHello(slot, observed.revents)) return .retire;
+    }
 
     const listening = fds[2].revents;
     if (listening & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
@@ -179,7 +182,7 @@ fn accept(self: *Server) !void {
         Socket.close(fd);
         return;
     }
-    if (self.peer == null) {
+    if (self.peer == null or self.named_management) {
         for (&self.hellos) |*slot| {
             if (slot.* != null) continue;
             slot.* = .{ .fd = fd, .deadline = try Socket.Deadline.start(turn_ms) };
@@ -195,27 +198,27 @@ fn closeHello(slot: *?Hello) void {
     Socket.close(hello.fd);
 }
 
-fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !void {
-    const hello = if (slot.*) |*pending| pending else return;
+fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
+    const hello = if (slot.*) |*pending| pending else return false;
     if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0 or
         try hello.deadline.remaining() == 0)
     {
         closeHello(slot);
-        return;
+        return false;
     }
-    if (ready & linux.POLL.IN == 0) return;
+    if (ready & linux.POLL.IN == 0) return false;
 
     const suffix = hello.bytes[hello.received..];
     const count = linux.recvfrom(hello.fd, suffix.ptr, suffix.len, 0, null, null);
     switch (linux.errno(count)) {
-        .AGAIN, .INTR => return,
+        .AGAIN, .INTR => return false,
         .SUCCESS => if (count == 0) {
             closeHello(slot);
-            return;
+            return false;
         },
         else => {
             closeHello(slot);
-            return;
+            return false;
         },
     }
     hello.received += count;
@@ -223,15 +226,29 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !void {
     const attach = std.mem.startsWith(u8, &Wire.attach, prefix);
     const watch = std.mem.startsWith(u8, &Wire.watch, prefix);
     const drive = std.mem.startsWith(u8, &Wire.drive, prefix);
-    if (!attach and !watch and !drive) {
+    const manage = self.named_management and self.listener.endpoint == .unix;
+    const status = manage and std.mem.startsWith(u8, &Wire.manage_status, prefix);
+    const stop = manage and std.mem.startsWith(u8, &Wire.manage_stop, prefix);
+    if (!attach and !watch and !drive and !status and !stop) {
         closeHello(slot);
-        return;
+        return false;
     }
-    if (hello.received != hello.bytes.len) return;
+    if (hello.received != hello.bytes.len) return false;
 
+    if (status or stop) {
+        // A management connection never claims the PTY peer. A four-byte
+        // receipt fits on this fresh stream; never wait on a management peer.
+        const written = linux.sendto(hello.fd, &Wire.manage_ack, Wire.manage_ack.len, linux.MSG.NOSIGNAL, null, 0);
+        closeHello(slot);
+        return stop and written == Wire.manage_ack.len;
+    }
+    if (self.peer != null) {
+        closeHello(slot);
+        return false;
+    }
     const attachment = std.math.add(u64, self.last_attachment, 1) catch {
         closeHello(slot);
-        return;
+        return false;
     };
     std.debug.assert(self.peer == null);
     self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = watch or drive, .drive = drive };
@@ -239,6 +256,7 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !void {
     slot.* = null; // The active peer now owns this descriptor.
     for (&self.hellos) |*other| closeHello(other);
     try self.queueSnapshot(&self.peer.?);
+    return false;
 }
 
 fn snapshot(self: *Server, attachment: u64) ![]u8 {

@@ -153,6 +153,35 @@ Howl's local application is independent. Howl Sessions does not own VT parsing,
 fonts, rendering, a local desktop or process primitives. It owns when terminals
 are created, attached, detached, serviced, recovered and destroyed.
 
+## Local named terminals
+
+Start each terminal in its own foreground server (two shells or a supervisor
+you already use):
+
+    howl-session-server --name work -- /usr/bin/bash
+    howl-session-server --name logs -- /usr/bin/bash
+
+From another shell:
+
+    howl-session list
+    howl-session attach session work --drive
+    howl-session stop work
+
+Each name owns a Unix socket under the account's private
+$XDG_RUNTIME_DIR/howl-sessions directory. Names never refer to a PID.
+List probes readiness without taking the attachment, and reports stale or
+unreachable sockets as unavailable. A duplicate name refuses to start the
+new child. No socket is automatically reclaimed from another process.
+
+Detach by closing the client; it doesn't terminate the server or child.
+Reattaching by name reads the same live terminal. Stop requests shutdown
+from that exact named server, even while another client is watching. An
+accepted stop is a shutdown receipt, not a child exit code. This slice
+does not background the foreground server for you, survive a server
+restart, or expose the named management requests on TCP. For remote work,
+use an operator-created private StreamLocal route when account isolation
+matters; Hopward's TCP connection only carries the existing wire.
+
 ## Source and build owners
 
 - server/ owns the terminal lifecycle, configuration, sockets and wire
@@ -161,12 +190,13 @@ are created, attached, detached, serviced, recovered and destroyed.
   the wire and socket files with the server but imports no server
   implementation. The server executable does not import **Client.zig**.
 - cli/ consumes that client module and owns terminal input, display
-  and its attach-only **howl-session** CLI. The host does not compile or link
-  the server, PTY, VT or Lua, or resolve the server-only packages.
+  and the **howl-session** CLI. It uses Lua for explicit route config, but
+  does not compile or link the server, PTY or VT, or resolve those dependencies.
 - The top-level build stages both owner artifacts and runs their checks,
-  repository audit, and a real local attach over a private Unix socket.
+  repository audit, and private Unix, owned route, and two-terminal lifecycle smoke tests.
 
-Run **zig build check test** at the checkout root or either build root.\nThe CLI build reads the server-owned client source from the same checkout. Run
+Run **zig build check test** at the checkout root or either build root.
+The CLI build reads the server-owned client source from the same checkout. Run
 **zig build install** at the top level to stage both executables in
 **zig-out/bin/**, or at a build root to stage just its executable.
 

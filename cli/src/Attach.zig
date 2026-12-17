@@ -2,6 +2,7 @@
 const std = @import("std");
 const Client = @import("session_client");
 const Drive = @import("Drive.zig");
+const Local = @import("Local.zig");
 const Hopward = @import("hopward");
 const RouteConfig = @import("RouteConfig.zig");
 const Socket = Client.Socket;
@@ -11,6 +12,7 @@ pub const Address = union(enum) {
     tcp: struct { host: []const u8, port: u64 },
     route: struct { name: []const u8, config: []const u8, ssh_config: ?[]const u8 },
     unix: []const u8,
+    local: []const u8,
 };
 
 /// Connects once and owns the transport until the chosen attach mode returns.
@@ -38,6 +40,7 @@ pub fn attach(init: std.process.Init, address: Address, input: ?[]const u8, resi
             return runEndpoint(init, .{ .tcp = ip }, action, watch, drive, out);
         },
         .unix => |path| return runEndpoint(init, .{ .unix = try Socket.Path.parse(path) }, action, watch, drive, out),
+        .local => |name| return runEndpoint(init, .{ .unix = try Local.path(init, name) }, action, watch, drive, out),
     }
 }
 
