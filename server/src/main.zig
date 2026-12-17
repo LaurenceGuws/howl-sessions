@@ -65,4 +65,6 @@ test {
     std.testing.refAllDecls(@import("Terminal.zig"));
     std.testing.refAllDecls(@import("Config.zig"));
     std.testing.refAllDecls(@import("Server.zig"));
+    std.testing.refAllDecls(@import("Socket.zig"));
+    std.testing.refAllDecls(@import("Wire.zig"));
 }

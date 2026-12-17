@@ -2,9 +2,9 @@
 //! separate readiness; display consumption only governs the snapshot credit.
 const std = @import("std");
 const linux = std.os.linux;
-const Socket = @import("session_socket");
-const Wire = @import("session_wire");
 const Client = @import("session_client");
+const Socket = Client.Socket;
+const Wire = Client.Wire;
 const Drive = @This();
 const turn_ms = 3000;
 const Receive = enum { tag, snapshot_header, snapshot_body, result };

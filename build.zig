@@ -6,7 +6,6 @@ pub fn build(b: *std.Build) void {
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
     };
-    const client = b.dependency("client", args);
     const server = b.dependency("server", args);
     const host = b.dependency("host", args);
     const server_bin = server.artifact("howl-session-server");
@@ -16,7 +15,7 @@ pub fn build(b: *std.Build) void {
 
     const check = b.step("check", "Compile the packages and audit the repository");
     const tests = b.step("test", "Run the package suites and local attach smoke");
-    for ([_]*std.Build.Dependency{ client, server, host }) |package| {
+    for ([_]*std.Build.Dependency{ server, host }) |package| {
         check.dependOn(&package.builder.top_level_steps.get("check").?.step);
         tests.dependOn(&package.builder.top_level_steps.get("test").?.step);
     }

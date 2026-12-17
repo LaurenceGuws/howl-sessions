@@ -4,9 +4,8 @@
     .fingerprint = 0x4f29d39baa9847e5,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .client = .{ .path = "client" },
         .server = .{ .path = "server" },
         .host = .{ .path = "hosts/linux" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", "smoke.sh", "server", "hosts", "client" },
+    .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", "smoke.sh", "server", "hosts" },
 }

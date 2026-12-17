@@ -2,7 +2,7 @@
 const Config = @This();
 const std = @import("std");
 const Lua = @import("lua_mod");
-const Socket = @import("session_socket");
+const Socket = @import("Socket.zig");
 
 listen: Socket.Endpoint,
 

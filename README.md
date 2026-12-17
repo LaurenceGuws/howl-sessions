@@ -136,21 +136,20 @@ are created, attached, detached, serviced, recovered and destroyed.
 
 ## Source and build owners
 
-- server/ owns the PTY, canonical VT, config, attachments and foreground lifetime.
-  Its build produces **howl-session-server**. It imports the client package's
-  wire and socket modules, not the client or Linux host.
-- hosts/linux/ owns terminal input, display and the Linux CLI. Its own build
-  produces an attach-only **howl-session**. Its build has no PTY, VT or Lua.
-- client/ owns the client operations, wire values and socket primitives, with
-  separate exports so the server need not pull in the client implementation.
-  It has no server or UI imports.
-- The top-level build stages those same two artifacts and runs the three roots'
-  checks, repository audit, and a real host-to-server attach smoke. It does not
-  compile a combined executable.
+- server/ owns the terminal lifecycle, configuration, sockets and wire
+  contract. Its build produces **howl-session-server**.
+- server/src/Client.zig is the build's exported **client** module. It shares
+  the wire and socket files with the server but imports no server
+  implementation. The server executable does not import **Client.zig**.
+- hosts/linux/ consumes that client module and owns terminal input, display
+  and its attach-only **howl-session** CLI. The host does not compile or link
+  the server, PTY, VT or Lua.
+- The top-level build stages both owner artifacts and runs their checks,
+  repository audit, and a real host-to-server attach smoke.
 
-Run **zig build check test** at the checkout root or an individual build root.
-Run **zig build install** at the top level to stage both executables in
-**zig-out/bin/**, or in a package root to stage its own executable.
+Run **zig build check test** at the checkout root or either build root. Run
+**zig build install** at the top level to stage both executables in
+**zig-out/bin/**, or at a build root to stage just its executable.
 
 ## First design to challenge
 

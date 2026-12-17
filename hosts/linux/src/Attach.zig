@@ -3,7 +3,7 @@ const std = @import("std");
 const Client = @import("session_client");
 const Drive = @import("Drive.zig");
 const Hopward = @import("hopward");
-const Socket = @import("session_socket");
+const Socket = Client.Socket;
 
 /// The route is explicit; direct attach never asks the local resident.
 pub const Address = union(enum) {

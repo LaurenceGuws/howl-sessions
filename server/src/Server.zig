@@ -6,8 +6,8 @@ const linux = std.os.linux;
 const Terminal = @import("Terminal.zig");
 const Config = @import("Config.zig");
 
-const Socket = @import("session_socket");
-const Wire = @import("session_wire");
+const Socket = @import("Socket.zig");
+const Wire = @import("Wire.zig");
 const turn_ms = 3000;
 const hello_capacity = 4;
 const Hello = struct {

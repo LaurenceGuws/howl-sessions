@@ -5,11 +5,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const args = .{ .target = target, .optimize = optimize };
-    const client = b.dependency("client", args);
+    const client = b.dependency("server", args).module("client");
     const host = b.addModule("host", .{ .root_source_file = b.path("src/Attach.zig"), .target = target, .optimize = optimize, .single_threaded = true });
-    host.addImport("session_socket", client.module("socket"));
-    host.addImport("session_wire", client.module("wire"));
-    host.addImport("session_client", client.module("client"));
+    host.addImport("session_client", client);
     host.addImport("hopward", b.dependency("hopward", args).module("hopward"));
     const cli = b.addExecutable(.{ .name = "howl-session", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

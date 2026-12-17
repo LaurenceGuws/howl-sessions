@@ -4,7 +4,6 @@
     .fingerprint = 0xd59d7b2c393c6dc3,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .client = .{ .path = "../client" },
         .lua_mod = .{
             .url = "git+https://github.com/LaurenceGuws/lua-mod.git#39ce6a98c3716fd99b880f70668b2a8d0b32214e",
             .hash = "lua_mod-0.1.0-dev-Y3AD4fcnAADvahzAvA88UbfSxNt6sQ2H2t7GyvJ7f53p",

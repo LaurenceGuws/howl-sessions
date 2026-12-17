@@ -5,7 +5,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const args = .{ .target = target, .optimize = optimize };
-    const client = b.dependency("client", args);
+    // zig-audit: acknowledge discard
+    // reason: register the public module for downstream builds without importing it into the server.
+    _ = b.addModule("client", .{ .root_source_file = b.path("src/Client.zig"), .target = target, .optimize = optimize });
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -15,8 +17,6 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_pty", b.dependency("howl_pty", args).module("howl_pty"));
     module.addImport("howl_vt", b.dependency("howl_vt", args).module("howl_vt"));
     module.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
-    module.addImport("session_socket", client.module("socket"));
-    module.addImport("session_wire", client.module("wire"));
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
 
     const cli = b.addExecutable(.{ .name = "howl-session-server", .root_module = module });

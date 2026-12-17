@@ -1,8 +1,10 @@
 //! Foreground attach with an optional one-shot input or resize request.
 const std = @import("std");
 const linux = std.os.linux;
-const Socket = @import("session_socket");
-const Wire = @import("session_wire");
+/// Stream endpoints accepted by the client.
+pub const Socket = @import("Socket.zig");
+/// Message types used by hosts that implement duplex display and input.
+pub const Wire = @import("Wire.zig");
 
 /// Client-owned frame; release it after use.
 pub const Snapshot = struct {

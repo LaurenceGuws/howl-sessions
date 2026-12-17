@@ -4,7 +4,7 @@
     .fingerprint = 0x072162935c4910e1,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .client = .{ .path = "../../client" },
+        .server = .{ .path = "../../server" },
         .hopward = .{
             .url = "git+https://github.com/LaurenceGuws/hopward.git#fe4fb4d167345c9af3cb89dbf1246dd99601b3c3",
             .hash = "hopward-0.1.1-dev-fTqjH9L_BgDeTcumOAnWv5IelH6BiihjwAL3JLXsF6RI",
