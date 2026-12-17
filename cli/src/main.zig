@@ -7,27 +7,22 @@ const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { show, send, resize, input_run, input_status, input_cancel, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
+const Action = enum { show, send, resize, input_run, input_status, input_cancel, ls, session_new, session_rename, session_remove, terminal_new, terminal_rename, terminal_remove, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 
-const server_argument: cli.Argument = .{ .name = "SERVER", .min = 0, .description = "Named server from Lua; omit for the local server" };
 const server_options = [_]cli.Option{
+    .{ .name = "server", .kind = .text, .description = "Named server from Lua; omit for the local server" },
     .{ .name = "config", .kind = .text, .description = "Override the client Lua config for a named server" },
     .{ .name = "ssh-config", .kind = .text, .description = "Optional absolute OpenSSH config file for an SSH server" },
 };
 
-const terminal_options = server_options ++ [_]cli.Option{
-    .{ .name = "server", .kind = .text, .description = "Named server from Lua; omit for the local server" },
-    .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .required = true, .description = "Session name on the selected server" },
-    .{ .name = "terminal", .short = 't', .kind = .text, .value_name = "ID", .required = true, .description = "Terminal ID inside that session" },
-};
-
-const plan_options = [_]cli.Option{
-    .{ .name = "session", .short = 's', .kind = .text, .required = true, .description = "Session name" },
-    .{ .name = "terminal", .short = 't', .kind = .text, .required = true, .description = "Terminal ID inside the session" },
-};
+const session_selector: cli.Option = .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .required = true, .description = "Session name on the selected server" };
+const terminal_selector: cli.Option = .{ .name = "terminal", .short = 't', .kind = .text, .value_name = "ID", .required = true, .description = "Terminal ID inside that session" };
+const list_session: cli.Option = .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .description = "List terminals in this session instead" };
+const plan_options = [_]cli.Option{ session_selector, terminal_selector };
+const terminal_options = server_options ++ plan_options;
 const plan_incarnation: cli.Option = .{ .name = "incarnation", .kind = .unsigned, .description = "Expected incarnation from input status" };
 const plan_commands = [_]G.Command{
     .{ .name = "run", .description = "Submit one bounded JSON plan from standard input", .action = .input_run, .delimiter = .forbidden, .help_standalone = true, .options = &(plan_options ++ [_]cli.Option{plan_incarnation}) },
@@ -39,20 +34,10 @@ const plan_commands = [_]G.Command{
 };
 
 const session_name: cli.Argument = .{ .name = "NAME", .description = "Session name" };
-const terminal_id: cli.Argument = .{ .name = "ID", .description = "Numeric terminal ID from ls" };
 const terminal_commands = [_]G.Command{
-    .{ .name = "ls", .description = "List terminals in a session", .action = .terminal_ls, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
-    .{ .name = "new", .description = "Start another terminal in a session", .action = .terminal_new, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
-    .{ .name = "rename", .description = "Set the shared caption; pass an empty string to clear it", .action = .terminal_rename, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, terminal_id, .{ .name = "LABEL", .description = "Shared terminal caption" } } },
-    .{ .name = "rm", .description = "Close a terminal and its child", .action = .terminal_remove, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, terminal_id } },
-};
-
-const session_commands = [_]G.Command{
-    .{ .name = "terminal", .description = "Manage terminals inside a session", .children = &terminal_commands },
-    .{ .name = "ls", .description = "List session names on the local server", .action = .session_ls, .delimiter = .forbidden, .help_standalone = true },
-    .{ .name = "new", .description = "Create an empty session", .action = .session_new, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
-    .{ .name = "rename", .description = "Rename a session without moving its terminals", .action = .session_rename, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{ session_name, .{ .name = "NEW_NAME", .description = "Replacement session name" } } },
-    .{ .name = "rm", .description = "Remove an empty session", .action = .session_remove, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{session_name} },
+    .{ .name = "new", .description = "Start another terminal in a session", .action = .terminal_new, .delimiter = .forbidden, .help_standalone = true, .options = &.{session_selector} },
+    .{ .name = "rename", .description = "Set a shared caption; pass an empty string to clear it", .action = .terminal_rename, .delimiter = .forbidden, .help_standalone = true, .options = &plan_options, .arguments = &.{.{ .name = "LABEL", .description = "Shared terminal caption" }} },
+    .{ .name = "rm", .description = "Close a terminal and its child", .action = .terminal_remove, .delimiter = .forbidden, .help_standalone = true, .options = &plan_options },
 };
 
 const host_commands = [_]G.Command{ .{
@@ -82,16 +67,36 @@ const host_commands = [_]G.Command{ .{
     }),
 }, .{
     .name = "ls",
-    .description = "List sessions and terminal captions on the selected server",
+    .description = "List sessions, or terminals within one session with -s",
     .action = .ls,
     .delimiter = .forbidden,
     .help_standalone = true,
-    .arguments = &.{server_argument},
-    .options = &server_options,
+    .options = &(server_options ++ [_]cli.Option{list_session}),
 }, .{
-    .name = "session",
-    .description = "Manage sessions on the local server",
-    .children = &session_commands,
+    .name = "new",
+    .description = "Create an empty session on the local server",
+    .action = .session_new,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .arguments = &.{session_name},
+}, .{
+    .name = "rename",
+    .description = "Rename a local session without moving its terminals",
+    .action = .session_rename,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .arguments = &.{ session_name, .{ .name = "NEW_NAME", .description = "Replacement session name" } },
+}, .{
+    .name = "rm",
+    .description = "Remove an empty local session",
+    .action = .session_remove,
+    .delimiter = .forbidden,
+    .help_standalone = true,
+    .arguments = &.{session_name},
+}, .{
+    .name = "term",
+    .description = "Manage terminals inside a local session",
+    .children = &terminal_commands,
 }, .{
     .name = "input",
     .description = "Run, observe or cancel a local terminal input plan",
@@ -117,7 +122,7 @@ const host_commands = [_]G.Command{ .{
 } };
 
 const root: G.Command = .{
-    .name = "howl-session",
+    .name = "hs",
     .description = "Howl Sessions",
     .children = &host_commands,
 };
@@ -153,11 +158,11 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .show, .send, .resize, .ls, .session_ls, .terminal_ls => {
+                .show, .send, .resize, .ls => {
                     runOnServer(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
-                            error.SessionMissing => "session not found; run session ls",
+                            error.SessionMissing => "session not found; run hs ls",
                             error.InvalidSessionName => "expected a valid session name",
                             error.UnknownServer => "unknown server in client Lua config",
                             error.InvalidServerConfig => "invalid server URI or Lua client config",
@@ -181,11 +186,7 @@ pub fn main(init: std.process.Init) !u8 {
                             error.ControlFailed => "server could not apply the request",
                             else => @errorName(err),
                         };
-                        try reportError(init, switch (call.action) {
-                            .session_ls => "session ls",
-                            .terminal_ls => "session terminal ls",
-                            else => @tagName(call.action),
-                        }, message);
+                        try reportError(init, @tagName(call.action), message);
                         return switch (err) {
                             error.InvalidSessionName, error.InvalidTerminalId, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath, error.ServerNameRequired, error.SshServerRequired => 2,
                             else => 1,
@@ -194,12 +195,12 @@ pub fn main(init: std.process.Init) !u8 {
                 },
                 .session_new, .session_rename, .session_remove, .terminal_new, .terminal_rename, .terminal_remove => {
                     const action = switch (call.action) {
-                        .session_new => "session new",
-                        .session_rename => "session rename",
-                        .session_remove => "session rm",
-                        .terminal_new => "session terminal new",
-                        .terminal_rename => "session terminal rename",
-                        .terminal_remove => "session terminal rm",
+                        .session_new => "new",
+                        .session_rename => "rename",
+                        .session_remove => "rm",
+                        .terminal_new => "term new",
+                        .terminal_rename => "term rename",
+                        .terminal_remove => "term rm",
                         else => return 2,
                     };
                     const id = changeLocal(init, call) catch |err| {
@@ -208,7 +209,7 @@ pub fn main(init: std.process.Init) !u8 {
                             error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available",
                             error.InvalidChange => "invalid session name or terminal caption",
                             error.InvalidTerminalId => "expected a nonzero decimal terminal ID from ls",
-                            error.SessionMissing => "session not found; run session ls",
+                            error.SessionMissing => "session not found; run hs ls",
                             error.SessionOccupied => "session name already exists",
                             error.SessionNotEmpty => "session still has terminals; close them first",
                             error.SessionLimit => "server is at its session limit",
@@ -278,16 +279,12 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn selectedServer(call: G.Invocation) ?[]const u8 {
-    if (call.option("server")) |value| return value.text;
-    if (call.action == .ls) if (call.argument(0)) |value| return value.text;
-    return null;
+    return if (call.option("server")) |value| value.text else null;
 }
 
 fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
     const mode: Connect.Mode = switch (call.action) {
-        .ls => .{ .inventory = .all },
-        .session_ls => .{ .inventory = .sessions },
-        .terminal_ls => .{ .inventory = .{ .terminals = call.argument(0).?.text } },
+        .ls => .{ .inventory = if (call.option("session")) |value| .{ .terminals = value.text } else .sessions },
         .show, .send, .resize => once: {
             const session = call.option("session").?.text;
             const name = try Socket.SessionName.parse(session);
@@ -334,14 +331,14 @@ fn changeLocal(init: std.process.Init, call: G.Invocation) !u64 {
             .terminal_remove => .terminal_remove,
             else => return error.InvalidChange,
         },
-        .session = call.argument(0).?.text,
+        .session = if (call.option("session")) |value| value.text else call.argument(0).?.text,
         .terminal = switch (call.action) {
-            .terminal_rename, .terminal_remove => try parseTerminalId(call.argument(1).?.text),
+            .terminal_rename, .terminal_remove => try parseTerminalId(call.option("terminal").?.text),
             else => 0,
         },
         .value = switch (call.action) {
             .session_rename => call.argument(1).?.text,
-            .terminal_rename => call.argument(2).?.text,
+            .terminal_rename => call.argument(0).?.text,
             else => "",
         },
     };
@@ -414,7 +411,7 @@ fn stopSession(init: std.process.Init, name: ?[]const u8, out: *std.Io.Writer) !
 fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {
     var buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &buffer);
-    try stderr.interface.print("howl-session {s}: {s}\n", .{ action, message });
+    try stderr.interface.print("hs {s}: {s}\n", .{ action, message });
     try stderr.interface.flush();
 }
 

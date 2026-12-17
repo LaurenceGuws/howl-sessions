@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("hopward", b.dependency("hopward", args).module("hopward"));
     module.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
-    const cli = b.addExecutable(.{ .name = "howl-session", .root_module = module });
+    const cli = b.addExecutable(.{ .name = "hs", .root_module = module });
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
     cli.root_module.addOptions("build_options", options);
@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     const version_check = b.addRunArtifact(cli);
     version_check.addArg("--version");
-    version_check.expectStdOutEqual(b.fmt("howl-session {s}\n", .{version}));
+    version_check.expectStdOutEqual(b.fmt("hs {s}\n", .{version}));
     tests.dependOn(&version_check.step);
     const cli_cases = .{
         .{ &.{}, "completion" },
@@ -51,13 +51,14 @@ pub fn build(b: *std.Build) void {
         .{ &.{ "show", "--help" }, "NAME" },
         .{ &.{ "send", "--help" }, "input" },
         .{ &.{ "resize", "--help" }, "ROWSxCOLS" },
-        .{ &.{ "ls", "--help" }, "SERVER" },
+        .{ &.{ "ls", "--help" }, "--server" },
+        .{ &.{ "term", "new", "--help" }, "--session" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
-        .{ &.{ "completion", "bash" }, "howl-session" },
-        .{ &.{ "completion", "fish" }, "howl-session" },
-        .{ &.{ "completion", "zsh" }, "howl-session" },
-        .{ &.{ "completion", "nu" }, "howl-session" },
-        .{ &.{ "completion", "pwsh" }, "howl-session" },
+        .{ &.{ "completion", "bash" }, "hs" },
+        .{ &.{ "completion", "fish" }, "hs" },
+        .{ &.{ "completion", "zsh" }, "hs" },
+        .{ &.{ "completion", "nu" }, "hs" },
+        .{ &.{ "completion", "pwsh" }, "hs" },
         .{ &.{ "__cli_complete_v1", "completion", "f" }, "fish" },
     };
     inline for (cli_cases) |case| {

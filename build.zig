@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     const server = b.dependency("server", args);
     const cli = b.dependency("cli", args);
     const server_bin = server.artifact("howl-session-server");
-    const cli_bin = cli.artifact("howl-session");
+    const cli_bin = cli.artifact("hs");
     b.installArtifact(server_bin);
     b.installArtifact(cli_bin);
 

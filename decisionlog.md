@@ -365,3 +365,11 @@ the default socket.
 
 The staged input pipeline was also dogfooded with Neovim: a 12-cell divider
 drag moved measured split widths from 40/39 to 52/27.
+
+## Shorten the local client without changing the wire
+
+The staged client is `hs`; the server stays `howl-session-server`. Session
+creation, rename and removal are root commands. `ls` lists sessions, or
+terminals with `-s`. `term` manages terminals inside an explicit session,
+and `input` remains separate. Named remote reads use `--server` consistently.
+Do not keep the old nested grammar as a parallel command surface.

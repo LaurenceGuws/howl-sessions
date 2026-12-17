@@ -50,14 +50,14 @@ Start the local server on its default private Unix socket:
 
 It prints the endpoint and waits with no sessions or children. In another shell:
 
-    howl-session session new work
-    howl-session session terminal new work
-    howl-session show -s work -t 1
+    hs new work
+    hs term new -s work
+    hs show -s work -t 1
 
 On-demand terminals use `/bin/sh -i` by default. Start with
 `howl-session-server --terminals 0 -- /usr/bin/bash` to choose a different
 command without creating a bootstrap terminal. An empty-start server keeps
-listening even when all sessions are removed; use `howl-session stop` to end it.
+listening even when all sessions are removed; use `hs stop` to end it.
 
 Supplying `-- /absolute/program` without a terminal count explicitly boots
 one terminal in `default`. Use `--terminals 2` before `--` for two PTYs with
@@ -69,9 +69,9 @@ children in either mode. An alternate listener selected with
 The command-line client performs one operation at a time, without changing
 your local TTY or using the alternate screen:
 
-    howl-session show -s default -t 1
-    howl-session send -s default -t 1 --input "$input_bytes"
-    howl-session resize -s default -t 1 --size 30x100
+    hs show -s default -t 1
+    hs send -s default -t 1 --input "$input_bytes"
+    hs resize -s default -t 1 --size 30x100
 
 `show` prints one plain-text view. `send` queues literal bytes, with no
 added newline, and reports admission rather than command execution.
@@ -88,7 +88,7 @@ available to downstream transport clients, but the CLI does not expose them.
 after admission. The single terminal-owned plan keeps running after that
 CLI exits. For example, hold Ctrl across a drag:
 
-    howl-session input run -s default -t 1 <<'JSON'
+    hs input run -s default -t 1 <<'JSON'
     [
       {"op":"key_down","key":"ctrl"},
       {"op":"button_down","button":"left","row":2,"col":3},
@@ -107,7 +107,7 @@ edges according to the child's live modes. Unsupported pixel-mode mouse
 coordinates are refused, and legacy modes may report fewer events than
 the plan processes.
 
-`howl-session input status -s default -t 1` reports the incarnation, active
+`hs input status -s default -t 1` reports the incarnation, active
 plan, and one previous receipt as JSON. `processed` counts steps finished;
 `written` counts steps with direct bytes drained to the PTY. The held keys and button
 describe the plan's logical input, not app state. `cleanup_written` counts
@@ -141,10 +141,10 @@ server.
       },
     }
 
-    howl-session ls
-    howl-session ls office
-    howl-session show --server office -s default -t 1
-    howl-session show --server lab -s default -t 1
+    hs ls
+    hs ls --server office
+    hs show --server office -s default -t 1
+    hs show --server lab -s default -t 1
 
 The CLI copies and validates the configured endpoints, then closes Lua.
 An unknown name is an error. There is no scan or fallback. **ls** reads
@@ -207,19 +207,19 @@ them; neither command scans their directory. **stop NAME** still addresses
 that exact local development socket. A duplicate name is refused before
 starting a child, and no socket owned by another process is reclaimed.
 
-Use `howl-session session ls` for the local session names, `session new NAME`
-to create an empty session, `session rename NAME NEW_NAME` to change its
-lookup name without affecting attachments, and `session rm NAME` to remove
+Use `hs ls` for local session names, `hs new NAME` to create an empty
+session, `hs rename NAME NEW_NAME` to change its lookup name without
+affecting attachments, and `hs rm NAME` to remove
 an empty session. A nonempty session is refused. A session created explicitly
 can remain empty; the bootstrap session still retires on its last terminal.
 In bootstrap mode the server exits when it has no sessions left; in empty-start mode it stays available.
 
 Within a session:
 
-    howl-session session terminal ls NAME
-    howl-session session terminal new NAME
-    howl-session session terminal rename NAME ID LABEL
-    howl-session session terminal rm NAME ID
+    hs ls -s NAME
+    hs term new -s NAME
+    hs term rename -s NAME -t ID LABEL
+    hs term rm -s NAME -t ID
 
 `new` uses the server's startup command and prints the created terminal ID.
 It shares the 16-terminal cap with startup. `rename` sets a shared tab label,
@@ -243,7 +243,7 @@ rename API. A startup label applies to the first terminal only.
   the wire and socket files with the server but imports no server
   implementation. The server executable does not import **Client.zig**.
 - cli/ consumes that client module and owns terminal input, display
-  and the **howl-session** CLI. It uses Lua for explicit route config, but
+  and the **hs** CLI. It uses Lua for explicit route config, but
   does not compile or link the server, PTY or VT, or resolve those dependencies.
 - The top-level build stages both owner artifacts and runs their checks,
   repository audit, and private Unix, owned route, and two-terminal lifecycle smoke tests.
