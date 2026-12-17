@@ -214,8 +214,9 @@ represents the complete session and terminal hierarchy.
 
 ## Source and build owners
 
-- server/ owns the terminal lifecycle, configuration, sockets and wire
-  contract. Its build produces **howl-session-server**.
+- server/ builds **howl-session-server** and owns terminal lifecycle and
+  configuration. **server/src/Protocol.zig** defines messages, bounds, and
+  codecs shared with the client. **Socket.zig** owns Linux stream I/O.
 - server/src/Client.zig is the shared **client** module's entry point. It shares
   the wire and socket files with the server but imports no server
   implementation. The server executable does not import **Client.zig**.

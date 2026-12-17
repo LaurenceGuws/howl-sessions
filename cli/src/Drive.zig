@@ -4,7 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Client = @import("session_client");
 const Socket = Client.Socket;
-const Wire = Client.Wire;
+const Protocol = Client.Protocol;
 const Drive = @This();
 const turn_ms = 3000;
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
@@ -18,15 +18,15 @@ revision: u64 = 0,
 stdin_open: bool = true,
 socket_open: bool = true,
 receive: Receive = .tag,
-header: Wire.HeaderBytes = undefined,
-snapshot_header: Wire.Header = undefined,
+header: Protocol.HeaderBytes = undefined,
+snapshot_header: Protocol.Header = undefined,
 body: ?[]u8 = null,
 received: usize = 0,
 read_until: ?Socket.Deadline = null,
-input: [@sizeOf(Wire.RequestBytes) + Wire.max_input_bytes]u8 = undefined,
+input: [@sizeOf(Protocol.RequestBytes) + Protocol.max_input_bytes]u8 = undefined,
 input_len: usize = 0,
 input_until: ?Socket.Deadline = null,
-seen: Wire.SeenBytes = undefined,
+seen: Protocol.SeenBytes = undefined,
 seen_pending: bool = false,
 sending: Send = .idle,
 sent: usize = 0,
@@ -102,7 +102,7 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
 
 fn readInput(self: *Drive, fd: linux.fd_t) !void {
     if (!self.socket_open) return;
-    const header_len = @sizeOf(Wire.RequestBytes);
+    const header_len = @sizeOf(Protocol.RequestBytes);
     const data = self.input[header_len..];
     const read = linux.read(fd, data.ptr, data.len);
     switch (linux.errno(read)) {
@@ -114,7 +114,7 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
         self.stdin_open = false;
         return;
     }
-    const header: Wire.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(read) };
+    const header: Protocol.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(read) };
     self.input[0..header_len].* = header.encode();
     self.input_len = header_len + read;
     self.input_until = try Socket.Deadline.start(turn_ms);
@@ -125,7 +125,7 @@ fn readSocket(self: *Drive) !void {
         .tag => self.header[0..4],
         .snapshot_header => &self.header,
         .snapshot_body => self.body.?,
-        .result => self.header[0..@sizeOf(Wire.ResultBytes)],
+        .result => self.header[0..@sizeOf(Protocol.ResultBytes)],
     };
     const tail = target[self.received..];
     const read = linux.recvfrom(self.socket, tail.ptr, tail.len, linux.MSG.DONTWAIT, null, null);
@@ -146,16 +146,16 @@ fn readSocket(self: *Drive) !void {
     if (self.received != target.len) return;
     switch (self.receive) {
         .tag => {
-            self.receive = if (std.mem.eql(u8, target, &Wire.snapshot_tag))
+            self.receive = if (std.mem.eql(u8, target, &Protocol.snapshot_tag))
                 .snapshot_header
-            else if (std.mem.eql(u8, target, &Wire.result_tag) and self.input_until != null)
+            else if (std.mem.eql(u8, target, &Protocol.result_tag) and self.input_until != null)
                 .result
             else
                 return error.InvalidDriveFrame;
         },
         .snapshot_header => {
             if (self.output != null or self.seen_pending) return error.InvalidDriveFrame;
-            self.snapshot_header = try Wire.Header.decode(&self.header);
+            self.snapshot_header = try Protocol.Header.decode(&self.header);
             if (self.attachment) |attachment| {
                 if (self.snapshot_header.attachment != attachment or self.snapshot_header.revision <= self.revision)
                     return error.InvalidWatchSequence;
@@ -174,7 +174,7 @@ fn readSocket(self: *Drive) !void {
             self.nextFrame();
         },
         .result => {
-            const result = try Wire.ControlResult.decode(self.header[0..@sizeOf(Wire.ResultBytes)], self.attachment.?);
+            const result = try Protocol.ControlResult.decode(self.header[0..@sizeOf(Protocol.ResultBytes)], self.attachment.?);
             switch (result) {
                 .accepted => {},
                 .busy => return error.TerminalBusy,
@@ -198,7 +198,7 @@ fn render(self: *Drive, body: []const u8) !void {
     defer storage.deinit();
     const header = self.snapshot_header;
     try storage.writer.print("attachment {d} revision {d} size {d}x{d}\n", .{ header.attachment, header.revision, header.rows, header.cols });
-    try Wire.writeRows(header, body, &storage.writer);
+    try Protocol.writeRows(header, body, &storage.writer);
     self.output = try storage.toOwnedSlice();
     self.output_sent = 0;
 }
@@ -216,7 +216,7 @@ fn writeDisplay(self: *Drive) !void {
     if (self.output_sent != output.len) return;
     self.allocator.free(output);
     self.output = null;
-    self.seen = (Wire.Seen{ .attachment = self.attachment.?, .revision = self.revision }).encode();
+    self.seen = (Protocol.Seen{ .attachment = self.attachment.?, .revision = self.revision }).encode();
     self.seen_pending = true;
 }
 

@@ -6,7 +6,7 @@ const linux = std.os.linux;
 const Server = @import("Server.zig");
 const Config = @import("Config.zig");
 const Socket = @import("Socket.zig");
-const Wire = @import("Wire.zig");
+const Protocol = @import("Protocol.zig");
 const G = cli.Grammar(enum { serve });
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
 const root: G.Command = .{
@@ -86,14 +86,14 @@ test {
     std.testing.refAllDecls(@import("Config.zig"));
     std.testing.refAllDecls(@import("Server.zig"));
     std.testing.refAllDecls(@import("Socket.zig"));
-    std.testing.refAllDecls(@import("Wire.zig"));
+    std.testing.refAllDecls(@import("Protocol.zig"));
 }
 
 /// Runs one explicit config or local name and argv, returning the child's shell exit status.
 fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, caption: []const u8, argv: []const []const u8, out: *std.Io.Writer) !u8 {
     if (argv.len == 0 or !std.fs.path.isAbsolute(argv[0])) return error.AbsoluteProgramRequired;
     if ((config_path == null) == (name == null)) return error.ExactEndpointSelectionRequired;
-    const label = try Wire.Inventory.Caption.parse(caption);
+    const label = try Protocol.Inventory.Caption.parse(caption);
     const session_name = try Socket.SessionName.parse(name orelse "default");
     const endpoint: Socket.Endpoint = if (name != null) named: {
         const directory = try Socket.SessionDirectory.open(init.environ_map.get("XDG_RUNTIME_DIR"), true);

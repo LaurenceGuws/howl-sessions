@@ -4,11 +4,11 @@ const linux = std.os.linux;
 /// Stream endpoints accepted by the client.
 pub const Socket = @import("Socket.zig");
 /// Message types used by hosts that implement duplex display and input.
-pub const Wire = @import("Wire.zig");
+pub const Protocol = @import("Protocol.zig");
 
 /// Client-owned frame; release it after use.
 pub const Snapshot = struct {
-    header: Wire.Header,
+    header: Protocol.Header,
     body: []u8,
 
     /// Releases the frame body allocated by attach.
@@ -18,19 +18,19 @@ pub const Snapshot = struct {
 
     /// Renders the validated text grid without terminal control sequences.
     pub fn write(self: Snapshot, out: *std.Io.Writer) !void {
-        try Wire.writeRows(self.header, self.body, out);
+        try Protocol.writeRows(self.header, self.body, out);
     }
 };
 
 /// Optional single control request after the initial snapshot.
-pub const Action = union(enum) { observe, input: []const u8, resize: Wire.Size };
+pub const Action = union(enum) { observe, input: []const u8, resize: Protocol.Size };
 
 /// Attaches on a borrowed connected descriptor. The transport owner closes it.
 pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, action: Action, deadline: Socket.Deadline) !Snapshot {
-    if (action == .input and (action.input.len == 0 or action.input.len > Wire.max_input_bytes))
+    if (action == .input and (action.input.len == 0 or action.input.len > Protocol.max_input_bytes))
         return error.InvalidInputSize;
-    try writeAll(fd, deadline, &Wire.attach);
-    var bytes: Wire.HeaderBytes = undefined;
+    try writeAll(fd, deadline, &Protocol.attach);
+    var bytes: Protocol.HeaderBytes = undefined;
     try readAll(fd, deadline, &bytes);
     const snapshot = try readSnapshot(allocator, fd, deadline, &bytes);
     errdefer snapshot.deinit(allocator);
@@ -52,7 +52,7 @@ pub const Watch = struct {
 
     /// Starts read-only watch mode on a borrowed connected descriptor.
     pub fn open(fd: linux.fd_t, deadline: Socket.Deadline) !Watch {
-        try writeAll(fd, deadline, &Wire.watch);
+        try writeAll(fd, deadline, &Protocol.watch);
         return .{ .fd = fd, .first_deadline = deadline };
     }
 
@@ -60,7 +60,7 @@ pub const Watch = struct {
     pub fn next(self: *Watch, allocator: std.mem.Allocator) !?Snapshot {
         if (self.pending) return error.UnacknowledgedSnapshot;
         const first = self.attachment == null;
-        var bytes: Wire.HeaderBytes = undefined;
+        var bytes: Protocol.HeaderBytes = undefined;
         const deadline = if (first) initial: {
             try readAll(self.fd, self.first_deadline, &bytes);
             break :initial self.first_deadline;
@@ -96,7 +96,7 @@ pub const Watch = struct {
     /// Acknowledges only after the consumer has written the full snapshot.
     pub fn acknowledge(self: *Watch) !void {
         if (!self.pending) return error.NoPendingSnapshot;
-        const seen: Wire.Seen = .{ .attachment = self.attachment.?, .revision = self.revision };
+        const seen: Protocol.Seen = .{ .attachment = self.attachment.?, .revision = self.revision };
         try writeAll(self.fd, try Socket.Deadline.start(3000), &seen.encode());
         self.pending = false;
     }
@@ -104,7 +104,7 @@ pub const Watch = struct {
 
 /// Starts duplex mode on a borrowed connected descriptor.
 pub fn startDrive(fd: linux.fd_t, deadline: Socket.Deadline) !void {
-    try writeAll(fd, deadline, &Wire.drive);
+    try writeAll(fd, deadline, &Protocol.drive);
 }
 
 /// Opens a direct endpoint. The caller owns the resulting descriptor.
@@ -126,43 +126,43 @@ pub fn connect(endpoint: Socket.Endpoint, deadline: Socket.Deadline) !linux.fd_t
 pub fn manage(path: Socket.Path, stop: bool, deadline: Socket.Deadline) !void {
     const fd = try connect(.{ .unix = path }, deadline);
     defer Socket.close(fd);
-    try writeAll(fd, deadline, if (stop) &Wire.manage_stop else &Wire.manage_status);
-    var receipt: [Wire.manage_ack.len]u8 = undefined;
+    try writeAll(fd, deadline, if (stop) &Protocol.manage_stop else &Protocol.manage_status);
+    var receipt: [Protocol.manage_ack.len]u8 = undefined;
     readAll(fd, deadline, &receipt) catch |err| {
         if (stop) return error.StopOutcomeUnknown;
         return err;
     };
-    if (!std.mem.eql(u8, &receipt, &Wire.manage_ack))
+    if (!std.mem.eql(u8, &receipt, &Protocol.manage_ack))
         return if (stop) error.StopOutcomeUnknown else error.InvalidManagementReply;
 }
 
 /// Reads one server inventory without creating a terminal attachment.
 pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, out: *std.Io.Writer) !void {
-    try writeAll(fd, deadline, &Wire.Inventory.request);
-    var header: Wire.Inventory.ReplyHeader = undefined;
+    try writeAll(fd, deadline, &Protocol.Inventory.request);
+    var header: Protocol.Inventory.ReplyHeader = undefined;
     try readAll(fd, deadline, &header);
-    const body = try allocator.alloc(u8, try Wire.Inventory.decodeLength(&header));
+    const body = try allocator.alloc(u8, try Protocol.Inventory.decodeLength(&header));
     defer allocator.free(body);
     try readAll(fd, deadline, body);
-    try Wire.Inventory.write(body, out);
+    try Protocol.Inventory.write(body, out);
 }
 
-fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Wire.HeaderBytes) !Snapshot {
-    const header = try Wire.Header.decode(bytes);
+fn readSnapshot(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, bytes: *const Protocol.HeaderBytes) !Snapshot {
+    const header = try Protocol.Header.decode(bytes);
     const body = try allocator.alloc(u8, header.length);
     errdefer allocator.free(body);
     try readAll(fd, deadline, body);
-    try Wire.validate(header, body);
+    try Protocol.validate(header, body);
     return .{ .header = header, .body = body };
 }
 
-fn control(fd: linux.fd_t, deadline: Socket.Deadline, attachment: u64, kind: Wire.Request.Kind, payload: []const u8) !void {
-    const request = (Wire.Request{ .kind = kind, .attachment = attachment, .length = @intCast(payload.len) }).encode();
+fn control(fd: linux.fd_t, deadline: Socket.Deadline, attachment: u64, kind: Protocol.Request.Kind, payload: []const u8) !void {
+    const request = (Protocol.Request{ .kind = kind, .attachment = attachment, .length = @intCast(payload.len) }).encode();
     try writeAll(fd, deadline, &request);
     writeAll(fd, deadline, payload) catch return error.ControlOutcomeUnknown;
-    var ack: Wire.ResultBytes = undefined;
+    var ack: Protocol.ResultBytes = undefined;
     readAll(fd, deadline, &ack) catch return error.ControlOutcomeUnknown;
-    switch (Wire.ControlResult.decode(&ack, attachment) catch return error.ControlOutcomeUnknown) {
+    switch (Protocol.ControlResult.decode(&ack, attachment) catch return error.ControlOutcomeUnknown) {
         .accepted => {},
         .busy => return error.TerminalBusy,
         .closed => return error.ChildClosed,

@@ -18,7 +18,7 @@ pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory };
 /// Connects once and owns the transport until the chosen attach mode returns.
 pub fn attach(init: std.process.Init, address: Address, mode: Mode, out: *std.Io.Writer) !void {
     if (mode == .once and mode.once == .input and
-        (mode.once.input.len == 0 or mode.once.input.len > Client.Wire.max_input_bytes)) return error.InvalidInputSize;
+        (mode.once.input.len == 0 or mode.once.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
     switch (address) {
         .local => |endpoint| {
             const deadline = try Socket.Deadline.start(3000);

@@ -6,13 +6,13 @@ const Terminal = @import("Terminal.zig");
 const Config = @import("Config.zig");
 
 const Socket = @import("Socket.zig");
-const Wire = @import("Wire.zig");
+const Protocol = @import("Protocol.zig");
 const turn_ms = 3000;
 const hello_capacity = 4;
 const Hello = struct {
     fd: linux.fd_t,
     deadline: Socket.Deadline,
-    bytes: [Wire.attach.len]u8 = undefined,
+    bytes: [Protocol.attach.len]u8 = undefined,
     received: usize = 0,
     reply: ?[]u8 = null,
 };
@@ -23,13 +23,13 @@ const Peer = struct {
     fd: linux.fd_t,
     deadline: Socket.Deadline,
     phase: Phase = .snapshot,
-    header: [@max(@sizeOf(Wire.RequestBytes), @sizeOf(Wire.SeenBytes))]u8 = undefined,
-    body: [Wire.max_input_bytes]u8 = undefined,
+    header: [@max(@sizeOf(Protocol.RequestBytes), @sizeOf(Protocol.SeenBytes))]u8 = undefined,
+    body: [Protocol.max_input_bytes]u8 = undefined,
     length: usize = 0,
-    kind: Wire.Request.Kind = .input,
+    kind: Protocol.Request.Kind = .input,
     received: usize = 0,
     frame: ?[]u8 = null,
-    result: Wire.ResultBytes = undefined,
+    result: Protocol.ResultBytes = undefined,
     attachment: u64 = 0,
     watch: bool = false,
     drive: bool = false,
@@ -43,11 +43,11 @@ const Peer = struct {
 };
 
 comptime {
-    std.debug.assert(Wire.max_input_bytes <= Terminal.max_input_bytes);
+    std.debug.assert(Protocol.max_input_bytes <= Terminal.max_input_bytes);
 }
 
-const max_sessions = Wire.Inventory.max_sessions;
-const max_terminals_per_session = Wire.Inventory.max_terminals;
+const max_sessions = Protocol.Inventory.max_sessions;
+const max_terminals_per_session = Protocol.Inventory.max_terminals;
 const TerminalId = enum(u64) { _ };
 
 const Session = struct {
@@ -57,7 +57,7 @@ const Session = struct {
     const Entry = struct {
         id: TerminalId,
         terminal: *Terminal,
-        label: Wire.Inventory.Caption = .{},
+        label: Protocol.Inventory.Caption = .{},
 
         fn deinit(self: Entry, allocator: std.mem.Allocator) void {
             self.terminal.deinit();
@@ -130,7 +130,7 @@ const Sessions = struct {
     fn inventoryFrame(self: *const Sessions, allocator: std.mem.Allocator) ![]u8 {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
-        try bytes.resize(allocator, @sizeOf(Wire.Inventory.ReplyHeader));
+        try bytes.resize(allocator, @sizeOf(Protocol.Inventory.ReplyHeader));
         try bytes.append(allocator, @intCast(self.items.items.len));
         for (self.items.items) |*session| {
             const name = session.name.slice();
@@ -141,16 +141,16 @@ const Sessions = struct {
                 var id: [8]u8 = undefined;
                 std.mem.writeInt(u64, &id, @backingInt(entry.id), .big);
                 try bytes.appendSlice(allocator, &id);
-                var buffer: [Wire.Inventory.max_caption]u8 = undefined;
+                var buffer: [Protocol.Inventory.max_caption]u8 = undefined;
                 const caption = if (entry.label.len != 0)
                     entry.label.slice()
                 else
-                    Wire.Inventory.vtCaption(entry.terminal.observation().title() orelse "", &buffer);
+                    Protocol.Inventory.vtCaption(entry.terminal.observation().title() orelse "", &buffer);
                 try bytes.append(allocator, @intCast(caption.len));
                 try bytes.appendSlice(allocator, caption);
             }
         }
-        bytes.items[0..@sizeOf(Wire.Inventory.ReplyHeader)].* = Wire.Inventory.header(bytes.items.len - @sizeOf(Wire.Inventory.ReplyHeader));
+        bytes.items[0..@sizeOf(Protocol.Inventory.ReplyHeader)].* = Protocol.Inventory.header(bytes.items.len - @sizeOf(Protocol.Inventory.ReplyHeader));
         return bytes.toOwnedSlice(allocator);
     }
 
@@ -183,7 +183,7 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
 }
 
 /// On success, owns the listener and the bootstrap session's terminal.
-pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Wire.Inventory.Caption) !Server {
+pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Protocol.Inventory.Caption) !Server {
     var sessions: Sessions = .{};
     errdefer sessions.deinit(allocator);
     try sessions.create(allocator, session_name);
@@ -358,13 +358,13 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     }
     hello.received += count;
     const prefix = hello.bytes[0..hello.received];
-    const attach = std.mem.startsWith(u8, &Wire.attach, prefix);
-    const watch = std.mem.startsWith(u8, &Wire.watch, prefix);
-    const drive = std.mem.startsWith(u8, &Wire.drive, prefix);
-    const inventory = std.mem.startsWith(u8, &Wire.Inventory.request, prefix);
+    const attach = std.mem.startsWith(u8, &Protocol.attach, prefix);
+    const watch = std.mem.startsWith(u8, &Protocol.watch, prefix);
+    const drive = std.mem.startsWith(u8, &Protocol.drive, prefix);
+    const inventory = std.mem.startsWith(u8, &Protocol.Inventory.request, prefix);
     const manage = self.named_management and self.listener.endpoint == .unix;
-    const status = manage and std.mem.startsWith(u8, &Wire.manage_status, prefix);
-    const stop = manage and std.mem.startsWith(u8, &Wire.manage_stop, prefix);
+    const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
+    const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
     if (!attach and !watch and !drive and !status and !stop and !inventory) {
         self.closeHello(slot);
         return false;
@@ -382,9 +382,9 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     if (status or stop) {
         // A management connection never claims the PTY peer. A four-byte
         // receipt fits on this fresh stream; never wait on a management peer.
-        const written = linux.sendto(hello.fd, &Wire.manage_ack, Wire.manage_ack.len, linux.MSG.NOSIGNAL, null, 0);
+        const written = linux.sendto(hello.fd, &Protocol.manage_ack, Protocol.manage_ack.len, linux.MSG.NOSIGNAL, null, 0);
         self.closeHello(slot);
-        return stop and written == Wire.manage_ack.len;
+        return stop and written == Protocol.manage_ack.len;
     }
     if (self.peer != null) {
         self.closeHello(slot);
@@ -408,10 +408,10 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
 fn snapshot(self: *Server, attachment: u64) ![]u8 {
     const observation = self.terminal.observation();
     const view = observation.semanticView(0);
-    const count = try Wire.gridCellCount(view.rows, view.cols);
-    var bytes = try std.ArrayList(u8).initCapacity(self.allocator, @sizeOf(Wire.HeaderBytes) + count * 2);
+    const count = try Protocol.gridCellCount(view.rows, view.cols);
+    var bytes = try std.ArrayList(u8).initCapacity(self.allocator, @sizeOf(Protocol.HeaderBytes) + count * 2);
     errdefer bytes.deinit(self.allocator);
-    try bytes.resize(self.allocator, @sizeOf(Wire.HeaderBytes));
+    try bytes.resize(self.allocator, @sizeOf(Protocol.HeaderBytes));
 
     for (0..view.rows) |row| for (0..view.cols) |col| {
         const r: u16 = @intCast(row);
@@ -423,10 +423,10 @@ fn snapshot(self: *Server, attachment: u64) ![]u8 {
             try bytes.append(self.allocator, 0);
         } else {
             var scalars: [24]u21 = undefined;
-            var encoded: [Wire.max_cluster_bytes]u8 = undefined;
+            var encoded: [Protocol.max_cluster_bytes]u8 = undefined;
             var size: usize = 0;
             for (view.cellScalarsAt(r, c, &scalars)) |point| {
-                const scalar = if (Wire.safeScalar(point)) point else 0xfffd;
+                const scalar = if (Protocol.safeScalar(point)) point else 0xfffd;
                 size += std.unicode.utf8Encode(scalar, encoded[size..]) catch
                     try std.unicode.utf8Encode(0xfffd, encoded[size..]);
             }
@@ -434,7 +434,7 @@ fn snapshot(self: *Server, attachment: u64) ![]u8 {
             try bytes.appendSlice(self.allocator, encoded[0..size]);
         }
     };
-    const header: Wire.Header = .{
+    const header: Protocol.Header = .{
         .attachment = attachment,
         .revision = observation.semanticSequence(),
         .rows = view.rows,
@@ -442,9 +442,9 @@ fn snapshot(self: *Server, attachment: u64) ![]u8 {
         .cursor_row = view.cursor_row,
         .cursor_col = view.cursor_col,
         .cursor_visible = view.cursor_visible,
-        .length = @intCast(bytes.items.len - @sizeOf(Wire.HeaderBytes)),
+        .length = @intCast(bytes.items.len - @sizeOf(Protocol.HeaderBytes)),
     };
-    bytes.items[0..@sizeOf(Wire.HeaderBytes)].* = header.encode();
+    bytes.items[0..@sizeOf(Protocol.HeaderBytes)].* = header.encode();
     return bytes.toOwnedSlice(self.allocator);
 }
 
@@ -485,8 +485,8 @@ fn servicePeer(self: *Server, ready: i16) !void {
 
 fn readPeer(self: *Server, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.phase) {
-        .request_header => peer.header[0..@sizeOf(Wire.RequestBytes)],
-        .watch_ack => peer.header[0..@sizeOf(Wire.SeenBytes)],
+        .request_header => peer.header[0..@sizeOf(Protocol.RequestBytes)],
+        .watch_ack => peer.header[0..@sizeOf(Protocol.SeenBytes)],
         .watch_idle => peer.header[0..1],
         .request_body => peer.body[0..peer.length],
         .snapshot, .result => return,
@@ -509,8 +509,8 @@ fn readPeer(self: *Server, peer: *Peer) !void {
     peer.received = 0;
     switch (peer.phase) {
         .watch_ack => {
-            const seen: Wire.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
-            if (!seen.matches(peer.header[0..@sizeOf(Wire.SeenBytes)])) {
+            const seen: Protocol.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
+            if (!seen.matches(peer.header[0..@sizeOf(Protocol.SeenBytes)])) {
                 self.detach();
                 return;
             }
@@ -518,7 +518,7 @@ fn readPeer(self: *Server, peer: *Peer) !void {
         },
         .watch_idle => self.detach(),
         .request_header => {
-            const request = Wire.Request.decode(peer.header[0..@sizeOf(Wire.RequestBytes)], peer.attachment) catch {
+            const request = Protocol.Request.decode(peer.header[0..@sizeOf(Protocol.RequestBytes)], peer.attachment) catch {
                 self.detach();
                 return;
             };
@@ -530,9 +530,9 @@ fn readPeer(self: *Server, peer: *Peer) !void {
             // One admission point, only after the entire fenced frame is
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Socket.Deadline.start(turn_ms);
-            const outcome: Wire.ControlResult = switch (peer.kind) {
+            const outcome: Protocol.ControlResult = switch (peer.kind) {
                 .input => self.queueInput(buffer),
-                .resize => self.resize(Wire.Size.decode(buffer[0..@sizeOf(Wire.Size.Bytes)])),
+                .resize => self.resize(Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
             };
             peer.result = outcome.encode(peer.attachment);
             peer.phase = .result;
@@ -544,8 +544,8 @@ fn readPeer(self: *Server, peer: *Peer) !void {
 fn readDrive(self: *Server, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.drive_read) {
         .tag => peer.header[0..4],
-        .seen => peer.header[0..@sizeOf(Wire.SeenBytes)],
-        .input_header => peer.header[0..@sizeOf(Wire.RequestBytes)],
+        .seen => peer.header[0..@sizeOf(Protocol.SeenBytes)],
+        .input_header => peer.header[0..@sizeOf(Protocol.RequestBytes)],
         .input_body => peer.body[0..peer.length],
     };
     const suffix = buffer[peer.received..];
@@ -567,9 +567,9 @@ fn readDrive(self: *Server, peer: *Peer) !void {
     if (peer.received < buffer.len) return;
     switch (peer.drive_read) {
         .tag => {
-            peer.drive_read = if (std.mem.eql(u8, buffer, &Wire.seen_tag))
+            peer.drive_read = if (std.mem.eql(u8, buffer, &Protocol.seen_tag))
                 .seen
-            else if (std.mem.eql(u8, buffer, &Wire.input_tag))
+            else if (std.mem.eql(u8, buffer, &Protocol.input_tag))
                 .input_header
             else {
                 self.detach();
@@ -577,8 +577,8 @@ fn readDrive(self: *Server, peer: *Peer) !void {
             };
         },
         .seen => {
-            const seen: Wire.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
-            if (peer.phase != .watch_ack or !seen.matches(peer.header[0..@sizeOf(Wire.SeenBytes)])) {
+            const seen: Protocol.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
+            if (peer.phase != .watch_ack or !seen.matches(peer.header[0..@sizeOf(Protocol.SeenBytes)])) {
                 self.detach();
                 return;
             }
@@ -586,7 +586,7 @@ fn readDrive(self: *Server, peer: *Peer) !void {
             resetDriveRead(peer);
         },
         .input_header => {
-            const request = Wire.Request.decode(peer.header[0..@sizeOf(Wire.RequestBytes)], peer.attachment) catch {
+            const request = Protocol.Request.decode(peer.header[0..@sizeOf(Protocol.RequestBytes)], peer.attachment) catch {
                 self.detach();
                 return;
             };
@@ -631,7 +631,7 @@ fn writeDriveReceipt(self: *Server, peer: *Peer) void {
     }
 }
 
-fn queueInput(self: *Server, bytes: []const u8) Wire.ControlResult {
+fn queueInput(self: *Server, bytes: []const u8) Protocol.ControlResult {
     self.terminal.queueInput(bytes) catch |err| return switch (err) {
         error.InputPending => .busy,
         error.ChildClosed => .closed,
@@ -640,9 +640,9 @@ fn queueInput(self: *Server, bytes: []const u8) Wire.ControlResult {
     return .accepted;
 }
 
-fn resize(self: *Server, size: Wire.Size) Wire.ControlResult {
+fn resize(self: *Server, size: Protocol.Size) Protocol.ControlResult {
     if (self.terminal.child_exit != null or self.terminal.write_closed) return .closed;
-    const cells = Wire.gridCellCount(size.rows, size.cols) catch return .invalid_size;
+    const cells = Protocol.gridCellCount(size.rows, size.cols) catch return .invalid_size;
     std.debug.assert(cells != 0);
     self.terminal.resize(size.rows, size.cols) catch |err| return switch (err) {
         error.InvalidDimensions => .invalid_size,
@@ -740,12 +740,12 @@ test "terminal positions compact without moving or reusing identities" {
 
     const independent = try sessions.startTerminal(allocator, lab, command);
     try std.testing.expectEqual(@as(u64, 11), @backingInt(independent.id));
-    current.terminals.items[0].label = try Wire.Inventory.Caption.parse("Build");
+    current.terminals.items[0].label = try Protocol.Inventory.Caption.parse("Build");
     const inventory = try sessions.inventoryFrame(allocator);
     defer allocator.free(inventory);
     var output: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&output);
-    try Wire.Inventory.write(inventory[@sizeOf(Wire.Inventory.ReplyHeader)..], &writer);
+    try Protocol.Inventory.write(inventory[@sizeOf(Protocol.Inventory.ReplyHeader)..], &writer);
     try std.testing.expectEqualStrings("work\n  10\t1 · Build\nlab\n  11\tterm1\n", writer.buffered());
     try std.testing.expect(current.find(independent.id) == null);
     try std.testing.expect(sessions.remove(allocator, work.slice()));
@@ -796,13 +796,13 @@ test "loopback reconnect observes the same child after canonical progress while 
         const first = try Socket.connect(loop.listener.endpoint);
         defer Socket.close(first);
         try stepTest(&loop);
-        try sendTest(first, Wire.attach[0..2]);
+        try sendTest(first, Protocol.attach[0..2]);
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
         try std.testing.expectEqual(@as(usize, 2), loop.hellos[0].?.received);
-        try sendTest(first, Wire.attach[2..]);
+        try sendTest(first, Protocol.attach[2..]);
         const snap = try receiveSnapshot(&loop, first);
-        const incomplete = (Wire.Request{ .kind = .input, .attachment = snap.attachment, .length = 6 }).encode();
+        const incomplete = (Protocol.Request{ .kind = .input, .attachment = snap.attachment, .length = 6 }).encode();
         try sendTest(first, &incomplete);
         try stepTest(&loop);
         try sendTest(first, "wrong");
@@ -834,20 +834,20 @@ test "loopback reconnect observes the same child after canonical progress while 
     const second = try Socket.connect(loop.listener.endpoint);
     defer Socket.close(second);
     try stepTest(&loop);
-    try sendTest(second, &Wire.attach);
+    try sendTest(second, &Protocol.attach);
     const after = try receiveSnapshot(&loop, second);
     try std.testing.expect(std.mem.startsWith(u8, &after.row, "after:"));
     try std.testing.expectEqual(pid, try parsePid(after.row[6..]));
     try std.testing.expect(after.revision > before.revision);
     try std.testing.expect(after.attachment > before.attachment);
     const finish = "finish\n";
-    const request = (Wire.Request{ .kind = .input, .attachment = after.attachment, .length = finish.len }).encode();
+    const request = (Protocol.Request{ .kind = .input, .attachment = after.attachment, .length = finish.len }).encode();
     try sendTest(second, &request);
     try stepTest(&loop);
     try sendTest(second, finish);
-    var receipt: Wire.ResultBytes = undefined;
+    var receipt: Protocol.ResultBytes = undefined;
     try receiveTest(&loop, second, &receipt);
-    try std.testing.expectEqual(Wire.ControlResult.accepted, try Wire.ControlResult.decode(&receipt, after.attachment));
+    try std.testing.expectEqual(Protocol.ControlResult.accepted, try Protocol.ControlResult.decode(&receipt, after.attachment));
     for (0..120) |_| {
         if (terminal.output_closed and terminal.child_exit != null) break;
         try stepTest(&loop);
@@ -894,11 +894,11 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, Wire.watch[0..2]);
+    try sendTest(watcher, Protocol.watch[0..2]);
     try stepTest(&server);
     try std.testing.expectEqual(@as(usize, 2), server.hellos[0].?.received);
     try std.testing.expect(server.peer == null);
-    try sendTest(watcher, Wire.watch[2..]);
+    try sendTest(watcher, Protocol.watch[2..]);
     const first = try receiveWatchHeader(&server, watcher);
     try std.testing.expectEqual(@as(u64, 1), first.attachment);
 
@@ -909,7 +909,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const contender = try Socket.connect(server.listener.endpoint);
     defer Socket.close(contender);
     try stepTest(&server);
-    try sendTest(contender, &Wire.attach);
+    try sendTest(contender, &Protocol.attach);
     try stepTest(&server);
     try expectClosedTest(contender);
     try std.testing.expectEqual(first.attachment, server.peer.?.attachment);
@@ -953,7 +953,7 @@ fn exerciseWatch(drive: bool) !void {
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, if (drive) &Wire.drive else &Wire.watch);
+    try sendTest(watcher, if (drive) &Protocol.drive else &Protocol.watch);
     const first = try receiveWatchHeader(&server, watcher);
 
     if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");
@@ -966,7 +966,7 @@ fn exerciseWatch(drive: bool) !void {
     var unexpected: [1]u8 = undefined;
     try std.testing.expectEqual(linux.E.AGAIN, linux.errno(linux.recvfrom(watcher, &unexpected, unexpected.len, 0, null, null)));
 
-    const seen = (Wire.Seen{ .attachment = first.attachment, .revision = first.revision }).encode();
+    const seen = (Protocol.Seen{ .attachment = first.attachment, .revision = first.revision }).encode();
     try sendTest(watcher, &seen);
     const latest = try receiveWatchHeader(&server, watcher);
     try std.testing.expectEqual(first.attachment, latest.attachment);
@@ -975,22 +975,22 @@ fn exerciseWatch(drive: bool) !void {
 }
 
 fn sendDriveTest(server: *Server, socket: linux.fd_t, attachment: u64, payload: []const u8) !void {
-    const header = (Wire.Request{ .kind = .input, .attachment = attachment, .length = @intCast(payload.len) }).encode();
+    const header = (Protocol.Request{ .kind = .input, .attachment = attachment, .length = @intCast(payload.len) }).encode();
     try sendTest(socket, &header);
     try sendTest(socket, payload);
-    var receipt: Wire.ResultBytes = undefined;
+    var receipt: Protocol.ResultBytes = undefined;
     try receiveTest(server, socket, &receipt);
-    try std.testing.expectEqual(Wire.ControlResult.accepted, try Wire.ControlResult.decode(&receipt, attachment));
+    try std.testing.expectEqual(Protocol.ControlResult.accepted, try Protocol.ControlResult.decode(&receipt, attachment));
 }
 
-fn receiveWatchHeader(server: *Server, socket: linux.fd_t) !Wire.Header {
-    var bytes: Wire.HeaderBytes = undefined;
+fn receiveWatchHeader(server: *Server, socket: linux.fd_t) !Protocol.Header {
+    var bytes: Protocol.HeaderBytes = undefined;
     try receiveTest(server, socket, &bytes);
-    const header = try Wire.Header.decode(&bytes);
+    const header = try Protocol.Header.decode(&bytes);
     const body = try std.testing.allocator.alloc(u8, header.length);
     defer std.testing.allocator.free(body);
     try receiveTest(server, socket, body);
-    try Wire.validate(header, body);
+    try Protocol.validate(header, body);
     return header;
 }
 
@@ -1001,23 +1001,23 @@ fn sendTest(fd: linux.fd_t, request: []const u8) !void {
 const TestSnapshot = struct { attachment: u64, revision: u64, row: [32]u8 };
 
 fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !TestSnapshot {
-    var bytes: Wire.HeaderBytes = undefined;
+    var bytes: Protocol.HeaderBytes = undefined;
     try receiveTest(loop, fd, &bytes);
-    const header = try Wire.Header.decode(&bytes);
+    const header = try Protocol.Header.decode(&bytes);
     try std.testing.expectEqual(@as(u16, 3), header.rows);
     try std.testing.expectEqual(@as(u16, 32), header.cols);
     const allocator = std.testing.allocator;
     const body = try allocator.alloc(u8, header.length);
     defer allocator.free(body);
     try receiveTest(loop, fd, body);
-    try Wire.validate(header, body);
+    try Protocol.validate(header, body);
     const view = loop.terminal.observation().semanticView(0);
     try std.testing.expectEqual(view.cursor_row, header.cursor_row);
     try std.testing.expectEqual(view.cursor_col, header.cursor_col);
     try std.testing.expectEqual(view.cursor_visible, header.cursor_visible);
     try std.testing.expectEqual(@as(u16, 1), header.cursor_row);
     try std.testing.expectEqual(@as(u16, 6), header.cursor_col);
-    var cells: Wire.Cells = .{ .remaining = body };
+    var cells: Protocol.Cells = .{ .remaining = body };
     var row: [32]u8 = @splat(' ');
     for (0..header.rows) |r| for (0..header.cols) |c| {
         const decoded = try cells.next();
