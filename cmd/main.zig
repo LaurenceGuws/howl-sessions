@@ -5,10 +5,19 @@ const build_options = @import("build_options");
 const Foreground = @import("session_foreground");
 const Host = @import("session_linux_host");
 
-const Action = enum { attach, completion, serve };
+const Action = enum { attach, attach_route, completion, serve };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
+
+const attach_relations: []const cli.Relation = &.{
+    .{ .kind = .conflicts, .option = "input", .other = "resize" },
+    .{ .kind = .conflicts, .option = "watch", .other = "input" },
+    .{ .kind = .conflicts, .option = "watch", .other = "resize" },
+    .{ .kind = .conflicts, .option = "drive", .other = "watch" },
+    .{ .kind = .conflicts, .option = "drive", .other = "input" },
+    .{ .kind = .conflicts, .option = "drive", .other = "resize" },
+};
 
 const root: G.Command = .{
     .name = "howl-session",
@@ -36,31 +45,36 @@ const root: G.Command = .{
             .name = "input",
             .kind = .text,
             .value_syntax = .literal,
+            .inherited = true,
             .description = "Queue one literal input chunk; no newline is added",
         }, .{
             .name = "resize",
             .kind = .text,
             .value_name = "ROWSxCOLS",
+            .inherited = true,
             .description = "Resize the current terminal (rows first)",
         }, .{
             .name = "watch",
+            .inherited = true,
             .description = "Stay attached for read-only updates",
         }, .{
             .name = "drive",
+            .inherited = true,
             .description = "Stay attached and forward standard input",
         } },
-        .relations = &.{
-            .{ .kind = .conflicts, .option = "input", .other = "resize" },
-            .{ .kind = .conflicts, .option = "watch", .other = "input" },
-            .{ .kind = .conflicts, .option = "watch", .other = "resize" },
-            .{ .kind = .conflicts, .option = "drive", .other = "watch" },
-            .{ .kind = .conflicts, .option = "drive", .other = "input" },
-            .{ .kind = .conflicts, .option = "drive", .other = "resize" },
-        },
+        .relations = attach_relations,
         .arguments = &.{
             .{ .name = "IPV4", .description = "Numeric IPv4 address" },
             .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
         },
+        .children = &.{.{
+            .name = "route",
+            .description = "Attach through an already active Hopward route",
+            .action = .attach_route,
+            .delimiter = .forbidden,
+            .help_standalone = true,
+            .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
+        }},
     }, .{
         .name = "completion",
         .description = "Generate a sourceable shell completion script",
@@ -106,10 +120,13 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach => Host.attach(
+                .attach, .attach_route => Host.attach(
                     init,
-                    call.argument(0).?.text,
-                    call.argument(1).?.unsigned,
+                    switch (call.action) {
+                        .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },
+                        .attach_route => .{ .route = call.argument(0).?.text },
+                        else => return 2,
+                    },
                     if (call.option("input")) |value| value.text else null,
                     if (call.option("resize")) |value| value.text else null,
                     call.option("watch") != null,
@@ -117,6 +134,10 @@ pub fn main(init: std.process.Init) !u8 {
                     writer,
                 ) catch |err| {
                     const message = switch (err) {
+                        error.InvalidRouteName => "invalid Hopward route name",
+                        error.RouteUnknown => "Hopward does not know that route",
+                        error.RouteNotReady => "Hopward route is not ready",
+                        error.InvalidHopwardReply => "no valid endpoint reply from Hopward; check resident version",
                         error.InvalidPort => "port must be 1 through 65535",
                         error.InvalidAddress => "use a numeric IPv4 address",
                         error.AttachTimedOut => "server did not complete the attach handshake in time",
@@ -131,7 +152,7 @@ pub fn main(init: std.process.Init) !u8 {
                     };
                     try reportError(init, "attach", message);
                     return switch (err) {
-                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize => 2,
+                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidRouteName => 2,
                         else => 1,
                     };
                 },

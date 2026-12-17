@@ -64,6 +64,10 @@ pub fn build(b: *std.Build) void {
     });
     linux_host.addImport("session_tcp", tcp);
     linux_host.addImport("session_wire", wire);
+    linux_host.addImport("hopward", b.dependency("hopward", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("hopward"));
 
     const cli = b.addExecutable(.{
         .name = "howl-session",
@@ -115,6 +119,7 @@ pub fn build(b: *std.Build) void {
         .{ &.{"--help"}, "completion" },
         .{ &.{"--version"}, manifest.version },
         .{ &.{ "attach", "--help" }, "IPV4" },
+        .{ &.{ "attach", "route", "--help" }, "ROUTE" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
         .{ &.{ "completion", "bash" }, "howl-session" },
         .{ &.{ "completion", "fish" }, "howl-session" },

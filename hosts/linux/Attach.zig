@@ -2,11 +2,34 @@
 const std = @import("std");
 const Client = @import("Client.zig");
 const Drive = @import("Drive.zig");
+const Hopward = @import("hopward");
+
+/// The route is explicit; direct attach never asks the local resident.
+pub const Address = union(enum) {
+    tcp: struct { host: []const u8, port: u64 },
+    route: []const u8,
+};
+
+fn resolve(init: std.process.Init, address: Address) !std.Io.net.Ip4Address {
+    switch (address) {
+        .tcp => |direct| {
+            if (direct.port == 0 or direct.port > std.math.maxInt(u16)) return error.InvalidPort;
+            return std.Io.net.Ip4Address.parse(direct.host, @intCast(direct.port)) catch return error.InvalidAddress;
+        },
+        .route => |name| {
+            // Use the current loaded plan, not a disk config or a cached activation.
+            const endpoint = Hopward.client.resolve(init.io, init.environ_map.get("XDG_RUNTIME_DIR"), name, null) catch |err| switch (err) {
+                error.EndOfStream, error.InvalidMessage, error.InvalidEndpointReply => return error.InvalidHopwardReply,
+                else => return err,
+            };
+            return endpoint.address();
+        },
+    }
+}
 
 /// Dispatches a Linux client attach without access to server internals.
-pub fn attach(init: std.process.Init, host: []const u8, port: u64, input: ?[]const u8, resize: ?[]const u8, watch: bool, drive: bool, out: *std.Io.Writer) !void {
-    if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
-    const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
+pub fn attach(init: std.process.Init, address: Address, input: ?[]const u8, resize: ?[]const u8, watch: bool, drive: bool, out: *std.Io.Writer) !void {
+    const endpoint = try resolve(init, address);
     const allocator = init.gpa;
     if (drive) return Drive.run(init, endpoint);
     if (watch) {

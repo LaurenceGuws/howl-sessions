@@ -94,6 +94,17 @@ not change local tty modes. EOF on stdin stops forwarding, not the child.
 Disconnect never replays input. Live resize and terminal-style rendering
 are not part of this cut.
 
+To attach using an already active Hopward route:
+
+    howl-session attach route lab/session --drive
+
+The Linux host resolves the named route once per invocation using the local
+Hopward control socket. It uses the resident's loaded plan, does not read
+disk config, and never starts or changes a route. A returned loopback endpoint
+is not proof the destination is healthy; the normal Sessions handshake must
+still succeed. No direct-address fallback or automatic retry is attempted.
+Use a Hopward resident that supports the typed endpoint query.
+
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
 
@@ -109,7 +120,7 @@ are created, attached, detached, serviced, recovered and destroyed.
 - transport/ owns shared Linux TCP and deadline primitives.
 - cmd/ composes the public server and host entry points in one executable.
 
-The Linux host's build module imports only the protocol and TCP primitives. It
+The Linux host imports only the protocol, TCP and the Hopward module. It
 cannot import the server, PTY or VT by module name. The server has no Linux-host
 import. There are no placeholder platform roots.
 
