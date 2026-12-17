@@ -48,7 +48,9 @@ pub fn build(b: *std.Build) void {
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },
-        .{ &.{ "attach", "--help" }, "SERVER" },
+        .{ &.{ "show", "--help" }, "NAME" },
+        .{ &.{ "send", "--help" }, "input" },
+        .{ &.{ "resize", "--help" }, "ROWSxCOLS" },
         .{ &.{ "ls", "--help" }, "SERVER" },
         .{ &.{"__cli_describe_v1"}, "cli-mod/grammar/v1" },
         .{ &.{ "completion", "bash" }, "howl-session" },

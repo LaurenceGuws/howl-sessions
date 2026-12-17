@@ -1,23 +1,28 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 7;
+const version: u8 = 8;
 
-/// The first four bytes choose the operation; zero selects the default terminal.
+/// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
-    /// Four-byte operation tag followed by the big-endian terminal ID.
-    pub const Bytes = [12]u8;
+    /// Operation tag, session-local ID, then a length-prefixed session name.
+    pub const Bytes = [45]u8;
     /// Attachment modes with stable message discriminants.
     pub const Kind = enum(u8) { once = 1, watch = 6, drive = 8 };
 
     kind: Kind,
-    terminal: ?u64 = null,
+    terminal: u64,
+    session: []const u8,
 
     /// Encodes a complete attachment request.
-    pub fn encode(self: Attach) Bytes {
-        var bytes: Bytes = undefined;
+    pub fn encode(self: Attach) !Bytes {
+        if (self.terminal == 0 or self.session.len == 0 or self.session.len > 32)
+            return error.InvalidTerminalSelector;
+        var bytes: Bytes = @splat(0);
         bytes[0..4].* = tag(self.kind);
-        std.mem.writeInt(u64, bytes[4..12], self.terminal orelse 0, .big);
+        std.mem.writeInt(u64, bytes[4..12], self.terminal, .big);
+        bytes[12] = @intCast(self.session.len);
+        @memcpy(bytes[13..][0..self.session.len], self.session);
         return bytes;
     }
 
@@ -27,9 +32,11 @@ pub const Attach = struct {
     }
 
     /// Reads a terminal selector after the caller has validated the tag.
-    pub fn decode(kind: Kind, bytes: *const Bytes) Attach {
+    pub fn decode(kind: Kind, bytes: *const Bytes) !Attach {
         const id = std.mem.readInt(u64, bytes[4..12], .big);
-        return .{ .kind = kind, .terminal = if (id == 0) null else id };
+        const length = bytes[12];
+        if (id == 0 or length == 0 or length > 32) return error.InvalidTerminalSelector;
+        return .{ .kind = kind, .terminal = id, .session = bytes[13..][0..length] };
     }
 };
 
@@ -559,8 +566,7 @@ pub const Inventory = struct {
         var found = view != .terminals;
         const count = (try take(&remaining, 1))[0];
         if (count > max_sessions) return error.InvalidInventory;
-        var ids: [max_sessions * max_terminals]u64 = undefined;
-        var used: usize = 0;
+        var ids: [max_terminals]u64 = undefined;
         var names: [max_sessions][]const u8 = undefined;
         for (0..count) |session_index| {
             const name_len = (try take(&remaining, 1))[0];
@@ -584,9 +590,8 @@ pub const Inventory = struct {
                 const id = std.mem.readInt(u64, (try take(&remaining, 8))[0..8], .big);
                 if (id == 0) return error.InvalidInventory;
                 if (out == null) {
-                    if (std.mem.indexOfScalar(u64, ids[0..used], id) != null) return error.InvalidInventory;
-                    ids[used] = id;
-                    used += 1;
+                    if (std.mem.indexOfScalar(u64, ids[0..index], id) != null) return error.InvalidInventory;
+                    ids[index] = id;
                 }
                 const caption_len = (try take(&remaining, 1))[0];
                 const caption = try take(&remaining, caption_len);
@@ -594,9 +599,9 @@ pub const Inventory = struct {
                 if (out != null and selected) {
                     const writer = out.?;
                     if (caption.len == 0)
-                        try writer.print("  {d}\tterm{d}\n", .{ id, index + 1 })
+                        try writer.print("  {d}  term{d}\n", .{ id, index + 1 })
                     else
-                        try writer.print("  {d}\t{d} · {s}\n", .{ id, index + 1, caption });
+                        try writer.print("  {d}  {d} · {s}\n", .{ id, index + 1, caption });
                 }
             }
         }
@@ -619,5 +624,5 @@ test "inventory rejects truncated and unsafe metadata before writing anything" {
     try std.testing.expectEqual(@as(usize, 0), out.end);
     const plain = [_]u8{ 1, 1, 's', 1, 0, 0, 0, 0, 0, 0, 0, 9, 0 };
     try Inventory.write(&plain, .all, &out);
-    try std.testing.expectEqualStrings("s\n  9\tterm1\n", out.buffered());
+    try std.testing.expectEqualStrings("s\n  9  term1\n", out.buffered());
 }

@@ -53,69 +53,26 @@ Pass **--config server.lua** only when selecting a different bind endpoint.
 The command prints its actual endpoint and starts one terminal by default.
 Use `--terminals 2` before `--` to start two independent PTYs with the same
 command (up to 16). The foreground server exits with the last retired
-child's status after draining its output. SIGINT/SIGTERM close the listener
-and release all children. A separate command can read a snapshot:
+child's status after draining its output. SIGINT/SIGTERM close the listener and release all children. The command-line
+client performs one operation at a time, without changing your local TTY
+or using the alternate screen:
 
-    zig-out/bin/howl-session attach
+    howl-session show -s default -t 1
+    howl-session send -s default -t 1 --input "$input_bytes"
+    howl-session resize -s default -t 1 --size 30x100
 
-The versioned handshake must finish before any snapshot is sent. Version 7
-returns a new attachment ID, the terminal revision, geometry, cursor and the
-visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
-length, exact cell count and printable scalars before showing output.
-Up to four pending connections can complete a hello, each with a three-second
-deadline. A complete valid hello claims at most one attachment on its
-selected terminal; it does not close other pending connections. A connect
-alone never claims it. Each attachment holds at most one owned snapshot
-with a send deadline. Styling and line
-presentation are not encoded yet. Plain attach is read-only. Use an optional
-literal input chunk to queue one request on the same attachment:
+`show` prints one plain-text view. `send` queues literal bytes, with no
+added newline, and reports admission rather than command execution.
+`resize` reports only after the PTY and VT both accept the new geometry.
+Neither mutation replays when its receipt is lost.
 
-    howl-session attach --input "$input_bytes"
-
-No newline is added. The request is limited to 4 KiB and must arrive in full
-before any bytes are queued. A receipt means accepted by the terminal queue,
-not executed by the child. No automatic replay occurs after disconnect.
-The snapshot is captured before the input; a fresh attach reads the newer
-view. Resize is a separate one-shot action and conflicts with input:
-
-    howl-session attach --resize 30x100
-
-The server bounds the new geometry before mutation, prepares the VT, updates
-the PTY, then commits the VT. An accepted receipt means both now agree. A plain
-attach never resizes the child. For continuous read-only views use:
-
-    howl-session attach --watch
-
-The watch blocks when the VT is unchanged. It acknowledges a frame only after
-printing it, and the server sends only the latest changed view once that
-credit returns. At most one frame is in flight per watcher; a missing
-acknowledgment expires. A final changed view is drained on child exit.
-Watch itself cannot submit input or resize. To drive one child interactively
-over the same connection, use:
-
-    howl-session attach --drive
-
-Drive forwards standard input and prints live snapshots. Input receipts and
-display credits are separate, so input can keep moving while the display is
-blocked. On a foreground TTY, drive forwards keystrokes immediately with
-local echo and line editing disabled. Press **Ctrl+]**, then **d** to detach;
-press **Ctrl+]** twice to send a literal Ctrl+]. The client restores local
-terminal settings on detach, disconnect, and handled termination signals
-(not SIGKILL). Piped input stays byte-for-byte; its EOF stops forwarding,
-not the child. Disconnect never replays input. A foreground drive sends its
-initial size and the latest `SIGWINCH` size through the same acknowledged
-control lane. A larger TTY keeps as many columns and then as many rows as
-fit within the 512-per-axis and 4,096-cell bounds; zero-size observations
-send nothing. Redirected stdin does not resize. With stdin and stdout on
-the same foreground ANSI terminal, drive draws the grid and cursor in the
-local alternate screen, leaving your original scrollback alone. The original
-screen returns on detach, disconnect or handled termination. Redirected
-output remains a plain snapshot stream. This view is text-only: styling and
-scrollback are not carried over the wire. The Linux PTY smoke uses Python 3.
+Wire version 8 requires a session name and an ID within it before admitting
+an attachment or any mutation. The bounded server watch/duplex paths remain
+available to downstream transport clients, but the CLI does not expose them.
 
 ## Select a server
 
-**attach** and **ls** use the same selector. No argument opens the private
+**ls** and the one-shot commands use the same endpoint selection. Omitting the server opens the private
 local server at **$XDG_RUNTIME_DIR/howl-sessions/.server.sock**. A missing
 socket is an error, not an empty inventory. A name looks up the entry in
 the client Lua config: **$XDG_CONFIG_HOME/howl-sessions/config.lua**, or
@@ -136,8 +93,8 @@ server.
 
     howl-session ls
     howl-session ls office
-    howl-session attach office --drive
-    howl-session attach lab --drive
+    howl-session show --server office -s default -t 1
+    howl-session show --server lab -s default -t 1
 
 The CLI copies and validates the configured endpoints, then closes Lua.
 An unknown name is an error. There is no scan or fallback. **ls** reads
@@ -171,28 +128,25 @@ are created, attached, detached, serviced, recovered and destroyed.
 An attachment client selects a server endpoint. The server owns sessions;
 each session owns its terminal instances, and each terminal owns a PTY child
 and canonical VT. Session names are scoped to a server. Terminals have
-numeric IDs unique within the server run, not required names. A session
+numeric IDs unique within their session's lifetime, not required names. A session
 keeps terminal order, so tab positions can compact after a removal without
 changing any surviving ID. Disconnect releases an attachment, not the
 terminal.
 
 Use the numeric ID in the first column of `ls`, not the tab number or
-caption: `howl-session attach --terminal 1` or
-`howl-session attach office --terminal 1 --drive`. The same selector works
-with one-shot input or resize and with watch. A missing ID fails without
-attaching or submitting input. IDs are scoped to the selected server run;
-run `ls` again after switching servers or restarting one.
+caption. Two sessions can each own terminal 1. Selection never falls back to
+another session or a different terminal. A rename preserves the session's
+terminal IDs; deleting and recreating a session starts a fresh ID namespace.
 
 The foreground entrypoint bootstraps one session with one or more terminals.
-Omitting `--terminal` selects the first live terminal in session order.
 When a child exits, its terminal is removed after output and any final
 watch view drain. The remaining tabs compact without changing IDs and can
 be driven or watched independently. Session management does not require new Lua keys.
 
 ## Local lifecycle and inventory
 
-Run the default server in the foreground, then use **ls**, **attach --drive**,
-or **stop** from another shell. Closing the attachment leaves the server
+Run the default server in the foreground, then use **ls**, **show**, **send**,
+**resize**, or **stop** from another shell. One-shot requests leave the server
 and child running. **stop** asks that server to shut down even while another
 client is watching. It does not run a PID-file kill.
 

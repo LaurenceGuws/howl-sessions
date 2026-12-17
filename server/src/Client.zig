@@ -26,10 +26,10 @@ pub const Snapshot = struct {
 pub const Action = union(enum) { observe, input: []const u8, resize: Protocol.Size };
 
 /// Attaches on a borrowed connected descriptor. The transport owner closes it.
-pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, terminal: ?u64, action: Action, deadline: Socket.Deadline) !Snapshot {
+pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, terminal: u64, action: Action, deadline: Socket.Deadline) !Snapshot {
     if (action == .input and (action.input.len == 0 or action.input.len > Protocol.max_input_bytes))
         return error.InvalidInputSize;
-    try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .once, .terminal = terminal }).encode());
+    try writeAll(fd, deadline, &(try (Protocol.Attach{ .kind = .once, .terminal = terminal, .session = session }).encode()));
     var bytes: Protocol.HeaderBytes = undefined;
     try readInitialHeader(fd, deadline, &bytes);
     const snapshot = try readSnapshot(allocator, fd, deadline, &bytes);
@@ -51,8 +51,8 @@ pub const Watch = struct {
     pending: bool = false,
 
     /// Starts read-only watch mode on a borrowed connected descriptor.
-    pub fn open(fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !Watch {
-        try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .watch, .terminal = terminal }).encode());
+    pub fn open(fd: linux.fd_t, session: []const u8, terminal: u64, deadline: Socket.Deadline) !Watch {
+        try writeAll(fd, deadline, &(try (Protocol.Attach{ .kind = .watch, .terminal = terminal, .session = session }).encode()));
         return .{ .fd = fd, .first_deadline = deadline };
     }
 
@@ -103,8 +103,8 @@ pub const Watch = struct {
 };
 
 /// Starts duplex mode on a borrowed connected descriptor.
-pub fn startDrive(fd: linux.fd_t, terminal: ?u64, deadline: Socket.Deadline) !void {
-    try writeAll(fd, deadline, &(Protocol.Attach{ .kind = .drive, .terminal = terminal }).encode());
+pub fn startDrive(fd: linux.fd_t, session: []const u8, terminal: u64, deadline: Socket.Deadline) !void {
+    try writeAll(fd, deadline, &(try (Protocol.Attach{ .kind = .drive, .terminal = terminal, .session = session }).encode()));
 }
 
 /// Opens a direct endpoint. The caller owns the resulting descriptor.

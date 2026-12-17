@@ -325,3 +325,12 @@ terminal, enter the alternate screen only after receiving a valid grid.
 Repaint in place and place the local cursor from the snapshot. Leave the
 alternate screen on normal and handled error paths without changing the
 remote alternate buffer or shell scrollback. The view remains text-only.
+
+## Keep the CLI one-shot and scope terminal IDs to a session
+
+Remove the interactive attach command and its CLI-only TTY renderer, watch,
+escape handling and job control. The server's bounded watch and duplex paths
+remain available to future downstream hosts. The CLI shows a plain screen
+or sends a literal chunk or resize with one receipt. Every operation selects
+a named session first, then a terminal ID allocated by that session. Separate
+sessions may each have ID 1; a missing session or ID never falls back.

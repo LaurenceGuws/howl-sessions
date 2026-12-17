@@ -2,29 +2,26 @@
 const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
-const Attach = @import("Attach.zig");
+const Connect = @import("Connect.zig");
 const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { attach, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
+const Action = enum { show, send, resize, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
-
-const attach_relations: []const cli.Relation = &.{
-    .{ .kind = .conflicts, .option = "input", .other = "resize" },
-    .{ .kind = .conflicts, .option = "watch", .other = "input" },
-    .{ .kind = .conflicts, .option = "watch", .other = "resize" },
-    .{ .kind = .conflicts, .option = "drive", .other = "watch" },
-    .{ .kind = .conflicts, .option = "drive", .other = "input" },
-    .{ .kind = .conflicts, .option = "drive", .other = "resize" },
-};
 
 const server_argument: cli.Argument = .{ .name = "SERVER", .min = 0, .description = "Named server from Lua; omit for the local server" };
 const server_options = [_]cli.Option{
     .{ .name = "config", .kind = .text, .description = "Override the client Lua config for a named server" },
     .{ .name = "ssh-config", .kind = .text, .description = "Optional absolute OpenSSH config file for an SSH server" },
+};
+
+const terminal_options = server_options ++ [_]cli.Option{
+    .{ .name = "server", .kind = .text, .description = "Named server from Lua; omit for the local server" },
+    .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .required = true, .description = "Session name on the selected server" },
+    .{ .name = "terminal", .short = 't', .kind = .text, .value_name = "ID", .required = true, .description = "Terminal ID inside that session" },
 };
 
 const session_name: cli.Argument = .{ .name = "NAME", .description = "Session name" };
@@ -45,21 +42,30 @@ const session_commands = [_]G.Command{
 };
 
 const host_commands = [_]G.Command{ .{
-    .name = "attach",
-    .description = "Attach to the local server or a named server in Lua",
-    .action = .attach,
+    .name = "show",
+    .description = "Print the terminal's current visible screen once",
+    .action = .show,
     .help_standalone = true,
     .delimiter = .forbidden,
-    .options = &(server_options ++ [_]cli.Option{
-        .{ .name = "terminal", .kind = .text, .value_name = "ID", .description = "Select a terminal by its numeric ID from ls" },
-        .{ .name = "input", .kind = .text, .value_syntax = .literal, .description = "Queue one literal input chunk; no newline is added" },
-        .{ .name = "resize", .kind = .text, .value_name = "ROWSxCOLS", .description = "Resize the current terminal (rows first)" },
-        .{ .name = "watch", .description = "Stay attached for read-only updates" },
-        .{ .name = "drive", .description = "Stay attached and forward standard input" },
+    .options = &terminal_options,
+}, .{
+    .name = "send",
+    .description = "Send one literal input chunk and print its receipt",
+    .action = .send,
+    .help_standalone = true,
+    .delimiter = .forbidden,
+    .options = &(terminal_options ++ [_]cli.Option{
+        .{ .name = "input", .kind = .text, .required = true, .value_syntax = .literal, .description = "Bytes to send; no newline is added" },
     }),
-    .relations = attach_relations,
-    .arguments = &.{server_argument},
-    .examples = &.{ "howl-session attach --drive", "howl-session attach office --terminal 1" },
+}, .{
+    .name = "resize",
+    .description = "Resize one terminal and print its receipt",
+    .action = .resize,
+    .help_standalone = true,
+    .delimiter = .forbidden,
+    .options = &(terminal_options ++ [_]cli.Option{
+        .{ .name = "size", .kind = .text, .value_name = "ROWSxCOLS", .required = true, .description = "Rows first, then columns" },
+    }),
 }, .{
     .name = "ls",
     .description = "List sessions and terminal captions on the selected server",
@@ -129,7 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .ls, .session_ls, .terminal_ls => {
+                .show, .send, .resize, .ls, .session_ls, .terminal_ls => {
                     runOnServer(init, call, writer) catch |err| {
                         const message = switch (err) {
                             error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
@@ -142,25 +148,19 @@ pub fn main(init: std.process.Init) !u8 {
                             error.ServerNameRequired => "--config requires a server name",
                             error.SshServerRequired => "--ssh-config requires an SSH server",
                             error.LocalServerUnavailable => "local private server is not available",
-                            error.ConnectFailed => if (call.argument(0) == null) "local private server is not available" else "could not connect to the selected server",
+                            error.ConnectFailed => if (selectedServer(call) == null) "local private server is not available" else "could not connect to the selected server",
                             error.InvalidSocketPath => "use an absolute Unix socket pathname",
                             error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
                             error.SocketPeerNotOwner => "the socket peer is not running as this account",
                             error.AttachTimedOut => "server did not complete the attach handshake in time",
                             error.InvalidTerminalId => "--terminal requires a nonzero decimal ID from ls",
-                            error.TerminalMissing => "terminal ID not found on the selected server; run ls again",
+                            error.TerminalMissing => "terminal not found in the selected session; run ls again",
                             error.InvalidInputSize => "input must be 1 through 4096 bytes",
                             error.ControlOutcomeUnknown => "control acknowledgment missing; verify state before retrying",
                             error.TerminalBusy => "terminal busy; no change accepted",
                             error.ChildClosed => "child closed; no change accepted",
                             error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
                             error.ControlFailed => "server could not apply the request",
-                            error.TtyNotForeground => "drive requires the foreground terminal",
-                            error.TtySizeReadFailed => "could not read the local terminal size",
-                            error.TtyModeFailed => "could not set or restore local terminal mode",
-                            error.DriveInterrupted => "drive interrupted; the remote terminal stays open",
-                            error.ScreenRestoreFailed => "could not restore the local display",
-                            error.DisplayStalled => "display stopped draining the final view",
                             else => @errorName(err),
                         };
                         try reportError(init, switch (call.action) {
@@ -246,33 +246,35 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
-    const mode: Attach.Mode = if (call.action == .terminal_ls) mode: {
-        const name = call.argument(0).?.text;
-        if (name.len == 0) return error.InvalidSessionName;
-        break :mode .{ .inventory = .{ .terminals = name } };
-    } else if (call.action == .ls or call.action == .session_ls)
-        .{ .inventory = if (call.action == .ls) .all else .sessions }
-    else if (call.option("resize")) |value| blk: {
-        const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
-        const rows = std.fmt.parseUnsigned(u16, value.text[0..x], 10) catch return error.InvalidTerminalSize;
-        const cols = std.fmt.parseUnsigned(u16, value.text[x + 1 ..], 10) catch return error.InvalidTerminalSize;
-        if (rows == 0 or cols == 0) return error.InvalidTerminalSize;
-        break :blk .{ .once = .{ .resize = .{ .rows = rows, .cols = cols } } };
-    } else if (call.option("input")) |value|
-        .{ .once = .{ .input = value.text } }
-    else if (call.option("watch") != null)
-        .watch
-    else if (call.option("drive") != null)
-        .drive
-    else
-        .{ .once = .observe };
+fn selectedServer(call: G.Invocation) ?[]const u8 {
+    if (call.option("server")) |value| return value.text;
+    if (call.action == .ls) if (call.argument(0)) |value| return value.text;
+    return null;
+}
 
-    const server = if (call.action != .terminal_ls and call.argument(0) != null) call.argument(0).?.text else null;
+fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
+    const mode: Connect.Mode = switch (call.action) {
+        .ls => .{ .inventory = .all },
+        .session_ls => .{ .inventory = .sessions },
+        .terminal_ls => .{ .inventory = .{ .terminals = call.argument(0).?.text } },
+        .show, .send, .resize => once: {
+            const session = call.option("session").?.text;
+            const name = try Socket.SessionName.parse(session);
+            const terminal = try parseTerminalId(call.option("terminal").?.text);
+            const action: Client.Action = if (call.option("size")) |value| resize: {
+                const x = std.mem.indexOfScalar(u8, value.text, 'x') orelse return error.InvalidTerminalSize;
+                const rows = std.fmt.parseUnsigned(u16, value.text[0..x], 10) catch return error.InvalidTerminalSize;
+                const cols = std.fmt.parseUnsigned(u16, value.text[x + 1 ..], 10) catch return error.InvalidTerminalSize;
+                if (Client.Protocol.gridCellCount(rows, cols)) |_| {} else |_| return error.InvalidTerminalSize;
+                break :resize .{ .resize = .{ .rows = rows, .cols = cols } };
+            } else if (call.option("input")) |value| .{ .input = value.text } else .observe;
+            break :once .{ .once = .{ .session = session[0..name.len], .terminal = terminal, .action = action } };
+        },
+        else => return error.InvalidChange,
+    };
     const config = if (call.option("config")) |value| value.text else null;
     const ssh_config = if (call.option("ssh-config")) |value| value.text else null;
-    const terminal = if (call.option("terminal")) |value| try parseTerminalId(value.text) else null;
-    return Attach.attach(init, try Config.select(init, server, config), ssh_config, mode, terminal, out);
+    return Connect.run(init, try Config.select(init, selectedServer(call), config), ssh_config, mode, out);
 }
 
 fn localPath(init: std.process.Init) !Socket.Path {
@@ -357,5 +359,4 @@ noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cl
 
 test {
     std.testing.refAllDecls(@import("Config.zig"));
-    std.testing.refAllDecls(@import("Drive.zig"));
 }

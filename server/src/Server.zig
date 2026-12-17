@@ -53,6 +53,7 @@ const TerminalId = enum(u64) { _ };
 const Session = struct {
     name: Socket.SessionName,
     keep_empty: bool = false,
+    last_terminal_id: u64 = 0,
     terminals: std.ArrayList(Entry) = .empty,
 
     const Entry = struct {
@@ -110,7 +111,6 @@ const Session = struct {
 
 const Sessions = struct {
     items: std.ArrayList(Session) = .empty,
-    last_terminal_id: u64 = 0,
 
     fn find(self: *const Sessions, name: []const u8) ?usize {
         for (self.items.items, 0..) |*session, index| {
@@ -129,7 +129,7 @@ const Sessions = struct {
         const index = self.find(name.slice()) orelse return error.SessionMissing;
         const session = &self.items.items[index];
         if (session.terminals.items.len == max_terminals_per_session) return error.TerminalLimit;
-        const next = std.math.add(u64, self.last_terminal_id, 1) catch return error.TerminalIdExhausted;
+        const next = std.math.add(u64, session.last_terminal_id, 1) catch return error.TerminalIdExhausted;
         try session.terminals.ensureUnusedCapacity(allocator, 1);
         // PTY and VT storage must not move when the session index grows.
         const terminal = try allocator.create(Terminal);
@@ -137,7 +137,7 @@ const Sessions = struct {
         try terminal.start(allocator, options);
         const entry: Session.Entry = .{ .id = @fromBackingInt(@intCast(next)), .terminal = terminal };
         session.terminals.appendAssumeCapacity(entry);
-        self.last_terminal_id = next;
+        session.last_terminal_id = next;
         return &session.terminals.items[session.terminals.items.len - 1];
     }
 
@@ -148,13 +148,12 @@ const Sessions = struct {
         return true;
     }
 
-    fn select(self: *Sessions, terminal: ?u64) ?*Session.Entry {
-        for (self.items.items) |*session| {
-            for (session.terminals.items) |*entry| {
-                if (terminal != null and @backingInt(entry.id) != terminal.?) continue;
-                if (entry.terminal.output_closed and entry.terminal.child_exit != null) continue;
-                return entry;
-            }
+    fn select(self: *Sessions, name: []const u8, terminal: u64) ?*Session.Entry {
+        const index = self.find(name) orelse return null;
+        for (self.items.items[index].terminals.items) |*entry| {
+            if (@backingInt(entry.id) != terminal) continue;
+            if (entry.terminal.output_closed and entry.terminal.child_exit != null) return null;
+            return entry;
         }
         return null;
     }
@@ -480,8 +479,11 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         return stop and written == Protocol.manage_ack.len;
     }
     if (hello.received != @sizeOf(Protocol.Attach.Bytes)) return false;
-    const request = Protocol.Attach.decode(kind.?, hello.bytes[0..@sizeOf(Protocol.Attach.Bytes)]);
-    const entry = self.sessions.select(request.terminal) orelse {
+    const request = Protocol.Attach.decode(kind.?, hello.bytes[0..@sizeOf(Protocol.Attach.Bytes)]) catch {
+        self.closeHello(slot);
+        return false;
+    };
+    const entry = self.sessions.select(request.session, request.terminal) orelse {
         hello.reply = self.allocator.dupe(u8, &Protocol.terminal_missing) catch {
             self.closeHello(slot);
             return false;
@@ -895,21 +897,21 @@ test "terminal positions compact without moving or reusing identities" {
     try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try next_terminal.runUntilExit(2000));
 
     const independent = try sessions.startTerminal(allocator, lab, command);
-    try std.testing.expectEqual(@as(u64, 11), @backingInt(independent.id));
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(independent.id));
     current.terminals.items[0].label = try Protocol.Inventory.Caption.parse("Build");
     const inventory = try sessions.inventoryFrame(allocator);
     defer allocator.free(inventory);
     var output: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&output);
     try Protocol.Inventory.write(inventory[@sizeOf(Protocol.Inventory.ReplyHeader)..], .all, &writer);
-    try std.testing.expectEqualStrings("work\n  10\t1 · Build\nlab\n  11\tterm1\n", writer.buffered());
+    try std.testing.expectEqualStrings("work\n  10  1 · Build\nlab\n  1  term1\n", writer.buffered());
     try std.testing.expect(current.find(independent.id) == null);
     try std.testing.expect(sessions.remove(allocator, work.slice()));
     const other = &sessions.items.items[sessions.find(lab.slice()).?];
     try std.testing.expectEqual(independent.terminal, other.find(independent.id).?);
     try independent.terminal.queueInput("done\n");
     try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try independent.terminal.runUntilExit(2000));
-    sessions.last_terminal_id = std.math.maxInt(u64);
+    other.last_terminal_id = std.math.maxInt(u64);
     try std.testing.expectError(error.TerminalIdExhausted, sessions.startTerminal(allocator, lab, command));
     try std.testing.expectEqual(@as(usize, 1), other.terminals.items.len);
 }
@@ -953,7 +955,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         const first = try Socket.connect(loop.listener.endpoint);
         defer Socket.close(first);
         try stepTest(&loop);
-        const request = (Protocol.Attach{ .kind = .once, .terminal = 1 }).encode();
+        const request = try (Protocol.Attach{ .kind = .once, .terminal = 1, .session = "test" }).encode();
         try sendTest(first, request[0..2]);
         try stepTest(&loop);
         try std.testing.expect(entry.peer == null);
@@ -997,7 +999,7 @@ test "loopback reconnect observes the same child after canonical progress while 
     const second = try Socket.connect(loop.listener.endpoint);
     defer Socket.close(second);
     try stepTest(&loop);
-    try sendTest(second, &(Protocol.Attach{ .kind = .once }).encode());
+    try sendTest(second, &(try (Protocol.Attach{ .kind = .once, .terminal = 1, .session = "test" }).encode()));
     const after = try receiveSnapshot(&loop, second);
     try std.testing.expect(std.mem.startsWith(u8, &after.row, "after:"));
     try std.testing.expectEqual(pid, try parsePid(after.row[6..]));
@@ -1058,7 +1060,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    const request = (Protocol.Attach{ .kind = .watch }).encode();
+    const request = try (Protocol.Attach{ .kind = .watch, .terminal = 1, .session = "test" }).encode();
     try sendTest(watcher, request[0..2]);
     try stepTest(&server);
     try std.testing.expectEqual(@as(usize, 2), server.hellos[0].?.received);
@@ -1076,7 +1078,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     const contender = try Socket.connect(server.listener.endpoint);
     defer Socket.close(contender);
     try stepTest(&server);
-    try sendTest(contender, &(Protocol.Attach{ .kind = .once }).encode());
+    try sendTest(contender, &(try (Protocol.Attach{ .kind = .once, .terminal = 1, .session = "test" }).encode()));
     try stepTest(&server);
     try stepTest(&server);
     try expectClosedTest(contender);
@@ -1122,7 +1124,7 @@ fn exerciseWatch(drive: bool) !void {
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
     try stepTest(&server);
-    try sendTest(watcher, &(Protocol.Attach{ .kind = if (drive) .drive else .watch, .terminal = 1 }).encode());
+    try sendTest(watcher, &(try (Protocol.Attach{ .kind = if (drive) .drive else .watch, .terminal = 1, .session = "test" }).encode()));
     const first = try receiveWatchHeader(&server, watcher);
 
     if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");

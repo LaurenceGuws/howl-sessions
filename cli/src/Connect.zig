@@ -1,25 +1,25 @@
-//! Linux host entry point for attach, watch and drive.
+//! Owns the selected local or SSH stream for one CLI request.
 const std = @import("std");
 const Client = @import("session_client");
-const Drive = @import("Drive.zig");
 const Hopward = @import("hopward");
 const Config = @import("Config.zig");
 const Socket = Client.Socket;
 
-/// Choose a single one-shot action, a read-only watch, or duplex drive.
-pub const Mode = union(enum) { once: Client.Action, watch, drive, inventory: Client.Protocol.Inventory.View };
+/// An inventory read or one operation on an explicitly scoped terminal.
+pub const Mode = union(enum) {
+    once: struct { session: []const u8, terminal: u64, action: Client.Action },
+    inventory: Client.Protocol.Inventory.View,
+};
 
-/// Connects once and owns the transport until the chosen attach mode returns.
-pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, terminal: ?u64, out: *std.Io.Writer) !void {
-    if (mode == .once and mode.once == .input and
-        (mode.once.input.len == 0 or mode.once.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
+/// Opens and closes the transport around one operation.
+pub fn run(init: std.process.Init, address: Config.Address, ssh_config: ?[]const u8, mode: Mode, out: *std.Io.Writer) !void {
     switch (address) {
         .local => |endpoint| {
             if (ssh_config != null) return error.SshServerRequired;
             const deadline = try Socket.Deadline.start(3000);
             const fd = try Client.connect(endpoint, deadline);
             defer Socket.close(fd);
-            return run(init, fd, deadline, mode, terminal, out);
+            return runConnected(init, fd, deadline, mode, out);
         },
         .remote => |remote| {
             var draft: Hopward.route_config.Draft = .{};
@@ -44,42 +44,25 @@ pub fn attach(init: std.process.Init, address: Config.Address, ssh_config: ?[]co
             const deadline = try Socket.Deadline.start(3000);
             var connection = try Hopward.Connection.open(init.io, &plan, "server", ssh_config);
             defer connection.close(init.io);
-            return run(init, connection.descriptor(), deadline, mode, terminal, out);
+            return runConnected(init, connection.descriptor(), deadline, mode, out);
         },
     }
 }
 
-fn run(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline, mode: Mode, terminal: ?u64, out: *std.Io.Writer) !void {
+fn runConnected(init: std.process.Init, fd: std.os.linux.fd_t, deadline: Socket.Deadline, mode: Mode, out: *std.Io.Writer) !void {
     const allocator = init.gpa;
+    if (mode == .once and mode.once.action == .input and
+        (mode.once.action.input.len == 0 or mode.once.action.input.len > Client.Protocol.max_input_bytes)) return error.InvalidInputSize;
     switch (mode) {
-        .drive => return Drive.run(init, fd, terminal, deadline),
         .inventory => |view| return Client.writeInventory(allocator, fd, deadline, view, out),
-        .watch => {
-            var stream = try Client.Watch.open(fd, terminal, deadline);
-            while (try stream.next(allocator)) |snapshot| {
-                defer snapshot.deinit(allocator);
-                try writeSnapshot(snapshot, out);
-                try out.flush();
-                try stream.acknowledge();
-            }
-        },
-        .once => |action| {
-            const snapshot = try Client.attach(allocator, fd, terminal, action, deadline);
+        .once => |request| {
+            const snapshot = try Client.attach(allocator, fd, request.session, request.terminal, request.action, deadline);
             defer snapshot.deinit(allocator);
-            try writeSnapshot(snapshot, out);
-            switch (action) {
-                .observe => {},
+            switch (request.action) {
+                .observe => try snapshot.write(out),
                 .input => try out.writeAll("input queued\n"),
                 .resize => |size| try out.print("resize applied {d}x{d}\n", .{ size.rows, size.cols }),
             }
         },
     }
-}
-
-fn writeSnapshot(snapshot: Client.Snapshot, out: *std.Io.Writer) !void {
-    const header = snapshot.header;
-    try out.print("attachment {d} revision {d} size {d}x{d} cursor {d},{d} visible={}\n", .{
-        header.attachment, header.revision, header.rows, header.cols, header.cursor_row, header.cursor_col, header.cursor_visible,
-    });
-    try snapshot.write(out);
 }
