@@ -334,3 +334,12 @@ remain available to future downstream hosts. The CLI shows a plain screen
 or sends a literal chunk or resize with one receipt. Every operation selects
 a named session first, then a terminal ID allocated by that session. Separate
 sessions may each have ID 1; a missing session or ID never falls back.
+
+## Bound combined input to a terminal incarnation
+
+The local JSON plan validates before writing, executes on the readiness loop
+and survives the submitting CLI. Only one plan holds keys per terminal.
+Use the published VT's key/mouse encoding; a mode-suppressed event is not a
+PTY write. Keep active logical holds, completed/write counts and one final
+receipt. Cancel only on an exact incarnation and plan ID, then release keys
+in reverse order. A dead terminal or timed-out write is not a replay cue.

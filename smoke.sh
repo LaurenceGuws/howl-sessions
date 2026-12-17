@@ -190,3 +190,78 @@ output=$("$cli" session terminal new default 2>&1) || status=$?
 wait "$alpha"
 alpha=
 echo 'failed exec and live terminal capacity still refuse without mutating existing entries'
+
+
+# A real PTY negotiates keyboard events and motion, then observes the Ctrl bit.
+timeout -k 3 20 "$server" -- /usr/bin/python3 -u -c '
+import os, tty
+tty.setraw(0)
+os.write(1, b"\x1b[>11u\x1b[?1003h\x1b[?1006hINPUT_READY\r\n")
+seen = bytearray()
+while True:
+    chunk = os.read(0, 256)
+    if not chunk: break
+    seen.extend(chunk)
+    if b"\x1b[<51;4;3M" in seen:
+        os.write(1, b"CTRL_MOUSE_REPORTED\r\n")
+        seen.clear()
+' >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+expect_view INPUT_READY -s default -t 1 >/dev/null
+python3 - "$cli" <<'PYTHON'
+import json, subprocess, sys, time
+cli = sys.argv[1]
+scope = ["-s", "default", "-t", "1"]
+
+def input_cmd(op, options=(), steps=None, rc=0):
+    p = subprocess.run([cli, "input", op, *scope, *options],
+                       input=None if steps is None else json.dumps(steps),
+                       capture_output=True, text=True, timeout=5)
+    assert p.returncode == rc, (op, p.returncode, p.stdout, p.stderr)
+    return json.loads(p.stdout)
+
+def observe(predicate):
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        receipt = input_cmd("status")
+        if predicate(receipt):
+            return receipt
+        time.sleep(.01)
+    raise AssertionError(receipt)
+
+initial = input_cmd("status")
+inc = str(initial["incarnation"])
+assert initial["active"] is None and initial["last"] is None
+assert input_cmd("run", steps=[{"op":"key_down","key":"ctrl"}], rc=1)["code"] == "invalid"
+steps = [
+    {"op":"key_down","key":"ctrl"},
+    {"op":"wait","ms":500},
+    {"op":"key_down","key":"c"},
+    {"op":"key_up","key":"c"},
+    {"op":"move","row":2,"col":3},
+    {"op":"key_up","key":"ctrl"},
+]
+posted = input_cmd("run", ("--incarnation", inc), steps)
+assert posted["active"]["id"] == 1
+observe(lambda r: r["active"] and r["active"]["held"][0] == "ctrl")
+assert input_cmd("run", steps=steps, rc=1)["code"] == "busy"
+done = observe(lambda r: r["active"] is None and r["last"])
+assert done["last"]["outcome"] == "completed", done
+assert done["last"]["processed"] == 6 and done["last"]["written"] == 5, done
+assert all(k is None for k in done["last"]["held"]), done
+
+posted = input_cmd("run", steps=[steps[0], {"op":"wait","ms":3000}, steps[-1]])
+assert posted["active"]["id"] == 2
+observe(lambda r: r["active"] and r["active"]["held"][0] == "ctrl")
+assert input_cmd("cancel", ("--incarnation", inc, "--id", "1"), rc=1)["code"] == "stale"
+assert input_cmd("cancel", ("--incarnation", inc, "--id", "2"))["active"]["outcome"] == "cancelling"
+done = observe(lambda r: r["active"] is None and r["last"]["id"] == 2)
+assert done["last"]["outcome"] == "cancelled" and all(k is None for k in done["last"]["held"]), done
+print("separate CLI status survives submitter exit; stale cancellation refused; exact cancellation released Ctrl")
+PYTHON
+expect_view CTRL_MOUSE_REPORTED -s default -t 1 >/dev/null
+"$cli" stop >/dev/null
+wait "$alpha"
+alpha=
+echo 'real PTY negotiated Kitty keys and SGR motion with the held Ctrl modifier'

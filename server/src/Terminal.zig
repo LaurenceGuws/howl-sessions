@@ -92,6 +92,30 @@ pub fn queueInput(self: *Terminal, bytes: []const u8) InputError!void {
     self.replies_before_input = self.emulator.replyBytes().len;
 }
 
+/// Sends one semantic input edge using the live VT's negotiated modes.
+pub fn queueEvent(self: *Terminal, allocator: std.mem.Allocator, event: vt.Terminal.InputEvent) !bool {
+    if (self.write_closed or self.child_exit != null) return error.ChildClosed;
+    if (self.input_end != 0) return error.InputPending;
+    var scratch: vt.Terminal.InputScratch = undefined;
+    var encoded = try self.emulator.encodeInput(allocator, &scratch, event);
+    defer encoded.deinit();
+    try self.queueInput(encoded.bytes);
+    return encoded.bytes.len != 0;
+}
+
+/// True while an admitted input chunk still has bytes to write.
+pub fn inputPending(self: *const Terminal) bool {
+    return self.input_end != 0;
+}
+
+/// Stops sending the remainder of the single owned input chunk.
+pub fn discardInput(self: *Terminal) void {
+    self.undelivered_input_bytes +|= self.input_end - self.input_start;
+    self.input_start = 0;
+    self.input_end = 0;
+    self.replies_before_input = 0;
+}
+
 /// Prepares canonical rows and columns, updates the PTY, then commits the VT.
 pub fn resize(self: *Terminal, rows: u16, cols: u16) ResizeError!void {
     var prepared = try self.emulator.prepareResize(rows, cols);

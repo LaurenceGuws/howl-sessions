@@ -7,7 +7,7 @@ const Config = @import("Config.zig");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
-const Action = enum { show, send, resize, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
+const Action = enum { show, send, resize, input_run, input_status, input_cancel, ls, session_ls, session_new, session_rename, session_remove, terminal_ls, terminal_new, terminal_rename, terminal_remove, stop, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -22,6 +22,20 @@ const terminal_options = server_options ++ [_]cli.Option{
     .{ .name = "server", .kind = .text, .description = "Named server from Lua; omit for the local server" },
     .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .required = true, .description = "Session name on the selected server" },
     .{ .name = "terminal", .short = 't', .kind = .text, .value_name = "ID", .required = true, .description = "Terminal ID inside that session" },
+};
+
+const plan_options = [_]cli.Option{
+    .{ .name = "session", .short = 's', .kind = .text, .required = true, .description = "Session name" },
+    .{ .name = "terminal", .short = 't', .kind = .text, .required = true, .description = "Terminal ID inside the session" },
+};
+const plan_incarnation: cli.Option = .{ .name = "incarnation", .kind = .unsigned, .description = "Expected incarnation from input status" };
+const plan_commands = [_]G.Command{
+    .{ .name = "run", .description = "Submit one bounded JSON plan from standard input", .action = .input_run, .delimiter = .forbidden, .help_standalone = true, .options = &(plan_options ++ [_]cli.Option{plan_incarnation}) },
+    .{ .name = "status", .description = "Print active state and last receipt as JSON", .action = .input_status, .delimiter = .forbidden, .help_standalone = true, .options = &plan_options },
+    .{ .name = "cancel", .description = "Cancel an exact plan and release its held keys", .action = .input_cancel, .delimiter = .forbidden, .help_standalone = true, .options = &(plan_options ++ [_]cli.Option{
+        .{ .name = "incarnation", .kind = .unsigned, .required = true, .description = "Terminal incarnation from input status" },
+        .{ .name = "id", .kind = .unsigned, .required = true, .description = "Active plan ID from input status" },
+    }) },
 };
 
 const session_name: cli.Argument = .{ .name = "NAME", .description = "Session name" };
@@ -78,6 +92,10 @@ const host_commands = [_]G.Command{ .{
     .name = "session",
     .description = "Manage sessions on the local server",
     .children = &session_commands,
+}, .{
+    .name = "input",
+    .description = "Run, observe or cancel a local terminal input plan",
+    .children = &plan_commands,
 }, .{
     .name = "stop",
     .description = "Request shutdown of the local foreground server",
@@ -212,6 +230,19 @@ pub fn main(init: std.process.Init) !u8 {
                         else => try writer.print("{s}\n", .{call.argument(0).?.text}),
                     }
                 },
+                .input_run, .input_status, .input_cancel => {
+                    runInputPlan(init, call, writer) catch |err| {
+                        try reportError(init, "input", switch (err) {
+                            error.InvalidPlan => "expected a bounded JSON array of input steps",
+                            error.InvalidTerminalId => "expected a nonzero decimal terminal ID from ls",
+                            error.InputPlanRefused => "server refused the request; see the JSON result",
+                            error.InputPlanOutcomeUnknown => "receipt missing; query input status before retrying",
+                            error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available",
+                            else => @errorName(err),
+                        });
+                        return if (err == error.InvalidPlan or err == error.InvalidTerminalId) 2 else 1;
+                    };
+                },
                 .stop => {
                     const name = if (call.argument(0)) |value| value.text else null;
                     stopSession(init, name, writer) catch |err| {
@@ -327,6 +358,50 @@ fn changeLocal(init: std.process.Init, call: G.Invocation) !u64 {
         .terminal_start_failed => error.TerminalStartFailed,
         .failed => error.ChangeFailed,
     };
+}
+
+fn runInputPlan(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) !void {
+    const Plan = Client.Protocol.InputPlan;
+    var request: Plan.Request = .{
+        .op = switch (call.action) {
+            .input_run => .run,
+            .input_status => .status,
+            .input_cancel => .cancel,
+            else => return error.InvalidPlan,
+        },
+        .session = call.option("session").?.text,
+        .terminal = try parseTerminalId(call.option("terminal").?.text),
+        .incarnation = if (call.option("incarnation")) |value| value.unsigned else null,
+        .id = if (call.option("id")) |value| value.unsigned else null,
+    };
+    var parsed: ?std.json.Parsed([]const Plan.Step) = null;
+    defer if (parsed) |data| data.deinit();
+    if (request.op == .run) {
+        const linux = std.os.linux;
+        const fd = std.Io.File.stdin().handle;
+        var input: [Plan.max_bytes + 1]u8 = undefined;
+        var len: usize = 0;
+        while (len < input.len) {
+            const tail = input[len..];
+            const count = linux.read(fd, tail.ptr, tail.len);
+            switch (linux.errno(count)) {
+                .INTR => continue,
+                .SUCCESS => if (count == 0) break,
+                else => return error.InputPlanReadFailed,
+            }
+            len += count;
+        }
+        if (len > Plan.max_bytes) return error.InvalidPlan;
+        parsed = std.json.parseFromSlice([]const Plan.Step, init.gpa, input[0..len], .{ .allocate = .alloc_always }) catch return error.InvalidPlan;
+        request.steps = parsed.?.value;
+    }
+    const reply = try Client.inputPlan(init.gpa, try localPath(init), request, try Socket.Deadline.start(3000));
+    try std.json.Stringify.value(reply, .{}, out);
+    try out.writeByte('\n');
+    if (reply.code != .ok) {
+        try out.flush();
+        return error.InputPlanRefused;
+    }
 }
 
 fn stopSession(init: std.process.Init, name: ?[]const u8, out: *std.Io.Writer) !void {

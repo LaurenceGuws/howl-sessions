@@ -159,6 +159,114 @@ test "local mutation frames reject invalid selectors and creation receipts" {
     try std.testing.expectError(error.InvalidChange, Change.Result.decode(&reply, .terminal_remove));
 }
 
+/// Bounded local input-plan control; JSON objects are length-framed, not streams.
+pub const InputPlan = struct {
+    /// Budget for one encoded request or reply.
+    pub const max_bytes = 4096;
+    /// Maximum submitted actions.
+    pub const max_steps = 32;
+    /// Maximum aggregate requested wait.
+    pub const max_wait_ms = 5000;
+    /// Maximum simultaneously held keys.
+    pub const max_held = 8;
+    /// Terminal-independent key names accepted by the first plan slice.
+    pub const Key = enum {
+        ctrl,
+        shift,
+        alt,
+        esc,
+        enter,
+        tab,
+        backspace,
+        up,
+        down,
+        left,
+        right,
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        i,
+        j,
+        k,
+        l,
+        m,
+        n,
+        o,
+        p,
+        q,
+        r,
+        s,
+        t,
+        u,
+        v,
+        w,
+        x,
+        y,
+        z,
+    };
+    /// Exact step shape; irrelevant fields are rejected by the server.
+    pub const Step = struct {
+        op: enum { key_down, key_up, move, wait },
+        key: ?Key = null,
+        row: ?u16 = null,
+        col: ?u16 = null,
+        ms: ?u16 = null,
+    };
+    /// Keeps every action scoped to the selected terminal.
+    pub const Request = struct {
+        op: enum { run, status, cancel },
+        session: []const u8,
+        terminal: u64,
+        steps: ?[]const Step = null,
+        incarnation: ?u64 = null,
+        id: ?u64 = null,
+    };
+    /// Steps completed at the PTY boundary, not application side effects.
+    pub const Progress = struct {
+        id: u64,
+        processed: u8 = 0,
+        written: u8 = 0,
+        pending: bool = false,
+        held: [max_held]?Key = @splat(null),
+        outcome: enum { running, cancelling, completed, cancelled, failed, unknown } = .running,
+    };
+    /// Readable current state and at most one retained terminal receipt.
+    pub const Reply = struct {
+        code: enum { ok, invalid, missing, busy, stale, failed },
+        incarnation: ?u64 = null,
+        active: ?Progress = null,
+        last: ?Progress = null,
+    };
+    /// Admission tag for a local plan operation.
+    pub const request_tag = [4]u8{ 'H', 'S', version, 19 };
+    /// Reply tag for a local plan operation.
+    pub const reply_tag = [4]u8{ 'H', 'S', version, 20 };
+    /// Tag followed by bounded big-endian body length.
+    pub const FrameHeader = [6]u8;
+
+    /// Encode a complete frame's length.
+    pub fn header(tag: [4]u8, len: usize) !FrameHeader {
+        if (len == 0 or len > max_bytes) return error.InvalidPlan;
+        var bytes: FrameHeader = undefined;
+        bytes[0..4].* = tag;
+        std.mem.writeInt(u16, bytes[4..6], @intCast(len), .big);
+        return bytes;
+    }
+
+    /// Reject an unrecognized or oversized frame before consuming its body.
+    pub fn length(tag: [4]u8, bytes: *const FrameHeader) !usize {
+        if (!std.mem.eql(u8, bytes[0..4], &tag)) return error.InvalidPlan;
+        const len = std.mem.readInt(u16, bytes[4..6], .big);
+        if (len == 0 or len > max_bytes) return error.InvalidPlan;
+        return len;
+    }
+};
+
 /// Tags used to choose the next bounded message length on a drive socket.
 pub const seen_tag = [4]u8{ 'H', 'S', version, 7 };
 /// One receipt identifying the exact attachment and displayed revision.

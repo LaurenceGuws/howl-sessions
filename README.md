@@ -70,6 +70,40 @@ Wire version 8 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
 available to downstream transport clients, but the CLI does not expose them.
 
+## Local input plans
+
+`input run` reads a JSON array on stdin, validates every step, and returns
+after admission. The single terminal-owned plan keeps running after that
+CLI exits. For example, hold Ctrl through a key and mouse move:
+
+    howl-session input run -s default -t 1 <<'JSON'
+    [
+      {"op":"key_down","key":"ctrl"},
+      {"op":"key_down","key":"c"},
+      {"op":"key_up","key":"c"},
+      {"op":"wait","ms":100},
+      {"op":"move","row":2,"col":3},
+      {"op":"key_up","key":"ctrl"}
+    ]
+    JSON
+
+Positions are zero-based terminal cells. This slice supports key edges,
+pointer motion and waits; button presses, dragging and pixel-mode mouse
+coordinates are not part of it. Howl VT encodes edges according to the
+child's live modes. Legacy apps may see fewer events than the plan
+processes.
+
+`howl-session input status -s default -t 1` reports the incarnation, active
+plan, and one previous receipt as JSON. `processed` counts steps finished;
+`written` counts steps with direct bytes drained to the PTY. The held list
+describes the plan's logical keys, not app state. An in-flight chunk is
+marked pending, not counted as written. Cancel with
+`input cancel -s default -t 1 --incarnation N --id PLAN_ID`; the server
+drains held keys and won't cancel a replacement terminal or newer plan.
+A write deadline reports `unknown` and blocks new plans on that terminal;
+do not replay an uncertain action. Status and receipts are memory-only and
+expire with that terminal. The CLI smoke uses Python 3 for the PTY canary.
+
 ## Select a server
 
 **ls** and the one-shot commands use the same endpoint selection. Omitting the server opens the private

@@ -7,12 +7,14 @@ const Config = @import("Config.zig");
 
 const Socket = @import("Socket.zig");
 const Protocol = @import("Protocol.zig");
+const InputPlan = @import("InputPlan.zig");
+const Plan = Protocol.InputPlan;
 const turn_ms = 3000;
 const hello_capacity = 4;
 const Hello = struct {
     fd: linux.fd_t,
     deadline: Socket.Deadline,
-    bytes: [@sizeOf(Protocol.Change.Bytes)]u8 = undefined,
+    bytes: [@sizeOf(Plan.FrameHeader) + Plan.max_bytes]u8 = undefined,
     received: usize = 0,
     reply: ?[]u8 = null,
 };
@@ -61,9 +63,12 @@ const Session = struct {
         terminal: *Terminal,
         label: Protocol.Inventory.Caption = .{},
         peer: ?Peer = null,
+        incarnation: u64,
+        input: InputPlan = .{},
 
         fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
             self.detach(allocator);
+            self.input.deinit(allocator);
             self.terminal.deinit();
             allocator.destroy(self.terminal);
         }
@@ -134,8 +139,9 @@ const Sessions = struct {
         // PTY and VT storage must not move when the session index grows.
         const terminal = try allocator.create(Terminal);
         errdefer allocator.destroy(terminal);
+        const incarnation = try terminalIncarnation();
         try terminal.start(allocator, options);
-        const entry: Session.Entry = .{ .id = @fromBackingInt(@intCast(next)), .terminal = terminal };
+        const entry: Session.Entry = .{ .id = @fromBackingInt(@intCast(next)), .terminal = terminal, .incarnation = incarnation };
         session.terminals.appendAssumeCapacity(entry);
         session.last_terminal_id = next;
         return &session.terminals.items[session.terminals.items.len - 1];
@@ -190,6 +196,19 @@ const Sessions = struct {
         self.items.deinit(allocator);
     }
 };
+
+fn terminalIncarnation() !u64 {
+    while (true) {
+        var id: u64 = 0;
+        const bytes = std.mem.asBytes(&id);
+        const count = linux.getrandom(bytes.ptr, bytes.len, 0);
+        if (linux.errno(count) == .INTR) continue;
+        if (count != bytes.len) return error.TerminalIdentityUnavailable;
+        // Preserve exact JSON integer round-trips in browser and CLI clients.
+        id = @as(u53, @truncate(id));
+        if (id != 0) return id;
+    }
+}
 
 allocator: std.mem.Allocator,
 sessions: Sessions,
@@ -260,6 +279,8 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         var index: usize = 0;
         while (index < session.terminals.items.len) {
             const entry = &session.terminals.items[index];
+            if (try entry.input.turn(entry.terminal, self.allocator)) |limit|
+                wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
             if (entry.peer) |*peer| {
                 if (peer.phase == .watch_idle and peer.revision != entry.terminal.observation().semanticSequence())
                     try self.queueSnapshot(entry, peer);
@@ -413,7 +434,15 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
 
     const end: usize = if (hello.received < 4)
         4
-    else if (std.mem.eql(u8, hello.bytes[0..4], &Protocol.Change.request_tag))
+    else if (std.mem.eql(u8, hello.bytes[0..4], &Plan.request_tag)) plan: {
+        const header_len = @sizeOf(Plan.FrameHeader);
+        if (hello.received < header_len) break :plan header_len;
+        const len = Plan.length(Plan.request_tag, hello.bytes[0..header_len]) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        break :plan header_len + len;
+    } else if (std.mem.eql(u8, hello.bytes[0..4], &Protocol.Change.request_tag))
         @sizeOf(Protocol.Change.Bytes)
     else
         @sizeOf(Protocol.Attach.Bytes);
@@ -440,7 +469,8 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     const status = manage and std.mem.startsWith(u8, &Protocol.manage_status, prefix);
     const stop = manage and std.mem.startsWith(u8, &Protocol.manage_stop, prefix);
     const change = manage and std.mem.startsWith(u8, &Protocol.Change.request_tag, prefix);
-    if (kind == null and !status and !stop and !inventory and !change) {
+    const plan = manage and std.mem.startsWith(u8, &Plan.request_tag, prefix);
+    if (kind == null and !status and !stop and !inventory and !change and !plan) {
         self.closeHello(slot);
         return false;
     }
@@ -448,6 +478,21 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
 
     if (inventory) {
         hello.reply = self.sessions.inventoryFrame(self.allocator) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        hello.received = 0;
+        return false;
+    }
+    if (plan) {
+        const header_len = @sizeOf(Plan.FrameHeader);
+        if (hello.received < header_len) return false;
+        const len = Plan.length(Plan.request_tag, hello.bytes[0..header_len]) catch {
+            self.closeHello(slot);
+            return false;
+        };
+        if (hello.received != header_len + len) return false;
+        hello.reply = self.planReply(hello.bytes[header_len..hello.received]) catch {
             self.closeHello(slot);
             return false;
         };
@@ -462,7 +507,7 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         };
         hello.reply = reply;
         hello.received = 0;
-        const request = Protocol.Change.decode(&hello.bytes) catch {
+        const request = Protocol.Change.decode(hello.bytes[0..@sizeOf(Protocol.Change.Bytes)]) catch {
             reply[0..@sizeOf(Protocol.Change.Result.Frame)].* = (Protocol.Change.Result{ .status = .invalid }).encode();
             return false;
         };
@@ -504,6 +549,66 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     slot.* = null; // This terminal now owns the descriptor.
     try self.queueSnapshot(entry, &entry.peer.?);
     return false;
+}
+
+fn planReply(self: *Server, bytes: []const u8) ![]u8 {
+    const result = self.planRequest(bytes);
+    const payload = try std.json.Stringify.valueAlloc(self.allocator, result, .{});
+    defer self.allocator.free(payload);
+    const header = try Plan.header(Plan.reply_tag, payload.len);
+    const reply = try self.allocator.alloc(u8, header.len + payload.len);
+    @memcpy(reply[0..header.len], &header);
+    @memcpy(reply[header.len..], payload);
+    return reply;
+}
+
+fn planRequest(self: *Server, bytes: []const u8) Plan.Reply {
+    const parsed = std.json.parseFromSlice(Plan.Request, self.allocator, bytes, .{}) catch return .{ .code = .invalid };
+    defer parsed.deinit();
+    const request = parsed.value;
+    const entry = self.sessions.select(request.session, request.terminal) orelse return .{ .code = .missing };
+    var code: @FieldType(Plan.Reply, "code") = .ok;
+    switch (request.op) {
+        .status => if (request.steps != null or request.id != null or request.incarnation != null) {
+            code = .invalid;
+        },
+        .run => run: {
+            if (request.steps == null or request.id != null) {
+                code = .invalid;
+                break :run;
+            }
+            if (request.incarnation) |expected| if (expected != entry.incarnation) {
+                code = .stale;
+                break :run;
+            };
+            if (entry.peer != null or entry.terminal.inputPending() or entry.input.active != null) {
+                code = .busy;
+                break :run;
+            }
+            if (entry.input.last) |last| if (last.outcome == .unknown) {
+                code = .failed;
+                break :run;
+            };
+            const view = entry.terminal.observation().semanticView(0);
+            entry.input.start(self.allocator, request.steps.?, view.rows, view.cols) catch |err| {
+                code = if (err == error.InvalidPlan) .invalid else .failed;
+            };
+        },
+        .cancel => cancel: {
+            if (request.steps != null or request.id == null or request.incarnation == null) {
+                code = .invalid;
+                break :cancel;
+            }
+            if (request.incarnation.? != entry.incarnation) {
+                code = .stale;
+                break :cancel;
+            }
+            entry.input.cancel(request.id.?) catch {
+                code = .stale;
+            };
+        },
+    }
+    return .{ .code = code, .incarnation = entry.incarnation, .active = if (entry.input.active) |active| active.progress else null, .last = entry.input.last };
 }
 
 fn applyChange(self: *Server, request: Protocol.Change, created: *u64) !Protocol.Change.Status {
@@ -688,7 +793,7 @@ fn readPeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             // One admission point, only after the entire fenced frame is
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Socket.Deadline.start(turn_ms);
-            peer.result = applyControl(entry.terminal, peer.kind, buffer).encode(peer.attachment);
+            peer.result = applyControl(entry, peer.kind, buffer).encode(peer.attachment);
             peer.phase = .result;
         },
         .snapshot, .result => {},
@@ -751,7 +856,7 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
         },
         .control_body => {
             peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
-            peer.result = applyControl(entry.terminal, peer.kind, buffer).encode(peer.attachment);
+            peer.result = applyControl(entry, peer.kind, buffer).encode(peer.attachment);
             peer.drive_receipt = true;
             peer.drive_receipt_sent = 0;
             resetDriveRead(peer);
@@ -786,10 +891,11 @@ fn writeDriveReceipt(self: *Server, entry: *Session.Entry, peer: *Peer) void {
     }
 }
 
-fn applyControl(terminal: *Terminal, kind: Protocol.Request.Kind, buffer: []const u8) Protocol.ControlResult {
+fn applyControl(entry: *Session.Entry, kind: Protocol.Request.Kind, buffer: []const u8) Protocol.ControlResult {
+    if (entry.input.active != null) return .busy;
     return switch (kind) {
-        .input => queueInput(terminal, buffer),
-        .resize => resize(terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
+        .input => queueInput(entry.terminal, buffer),
+        .resize => resize(entry.terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
     };
 }
 

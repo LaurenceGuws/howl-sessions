@@ -147,6 +147,26 @@ pub fn change(path: Socket.Path, request: Protocol.Change, deadline: Socket.Dead
     return Protocol.Change.Result.decode(&receipt, request.kind) catch error.ChangeOutcomeUnknown;
 }
 
+/// Submit or inspect one local plan; do not replay a missing receipt.
+pub fn inputPlan(allocator: std.mem.Allocator, path: Socket.Path, request: Protocol.InputPlan.Request, deadline: Socket.Deadline) !Protocol.InputPlan.Reply {
+    const Plan = Protocol.InputPlan;
+    const body = try std.json.Stringify.valueAlloc(allocator, request, .{});
+    defer allocator.free(body);
+    const header = try Plan.header(Plan.request_tag, body.len);
+    const fd = try connect(.{ .unix = path }, deadline);
+    defer Socket.close(fd);
+    try writeAll(fd, deadline, &header);
+    try writeAll(fd, deadline, body);
+    var reply: Plan.FrameHeader = undefined;
+    readAll(fd, deadline, &reply) catch return error.InputPlanOutcomeUnknown;
+    const len = Plan.length(Plan.reply_tag, &reply) catch return error.InputPlanOutcomeUnknown;
+    var bytes: [Plan.max_bytes]u8 = undefined;
+    readAll(fd, deadline, bytes[0..len]) catch return error.InputPlanOutcomeUnknown;
+    const parsed = std.json.parseFromSlice(Plan.Reply, allocator, bytes[0..len], .{}) catch return error.InputPlanOutcomeUnknown;
+    defer parsed.deinit();
+    return parsed.value;
+}
+
 /// Reads one server inventory without creating a terminal attachment.
 pub fn writeInventory(allocator: std.mem.Allocator, fd: linux.fd_t, deadline: Socket.Deadline, view: Protocol.Inventory.View, out: *std.Io.Writer) !void {
     try writeAll(fd, deadline, &Protocol.Inventory.request);
