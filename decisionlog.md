@@ -210,3 +210,13 @@ comparison in README.md are starting hypotheses, not accepted protocol choices.
 No new wire compatibility, compression policy, storage engine, deployment or
 external access design is selected. Establish exact current core pins and prove
 the happy path before expanding.
+
+## Caller-owned named routes
+
+The Linux CLI reads one explicit Lua route catalog and calls the published
+Hopward stream module for the selected route. The CLI owns the attachment
+lifetime: wire code borrows the descriptor, and the caller closes the
+descriptor and, for SSH, the owned OpenSSH process. No loopback proxy or
+Hopward resident is involved. Direct TCP, private Unix, and operator-created
+StreamLocal forwarding remain independent paths. OpenSSH -W carries TCP only
+and does not change server authentication or listener admission.

@@ -52,11 +52,15 @@ const host_commands = [_]G.Command{ .{
     },
     .children = &.{ .{
         .name = "route",
-        .description = "Attach through an already active Hopward route",
+        .description = "Attach through a caller-owned route loaded from Lua",
         .action = .attach_route,
         .delimiter = .forbidden,
         .help_standalone = true,
         .arguments = &.{.{ .name = "ROUTE", .description = "Named Hopward route" }},
+        .options = &.{
+            .{ .name = "config", .kind = .text, .description = "Lua route configuration file" },
+            .{ .name = "ssh-config", .kind = .text, .description = "Optional absolute OpenSSH config file" },
+        },
     }, .{
         .name = "socket",
         .description = "Attach to a same-account Unix socket",
@@ -115,44 +119,52 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .attach_route, .attach_socket => Attach.attach(
-                    init,
-                    switch (call.action) {
+                .attach, .attach_route, .attach_socket => {
+                    const address: Attach.Address = switch (call.action) {
                         .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },
-                        .attach_route => .{ .route = call.argument(0).?.text },
+                        .attach_route => .{ .route = .{
+                            .name = call.argument(0).?.text,
+                            .config = if (call.option("config")) |value| value.text else {
+                                try reportError(init, "attach", "attach route requires --config");
+                                return 2;
+                            },
+                            .ssh_config = if (call.option("ssh-config")) |value| value.text else null,
+                        } },
                         .attach_socket => .{ .unix = call.argument(0).?.text },
                         else => return 2,
-                    },
-                    if (call.option("input")) |value| value.text else null,
-                    if (call.option("resize")) |value| value.text else null,
-                    call.option("watch") != null,
-                    call.option("drive") != null,
-                    writer,
-                ) catch |err| {
-                    const message = switch (err) {
-                        error.InvalidRouteName => "invalid Hopward route name",
-                        error.RouteUnknown => "Hopward does not know that route",
-                        error.RouteNotReady => "Hopward route is not ready",
-                        error.InvalidHopwardReply => "no valid endpoint reply from Hopward; check resident version",
-                        error.InvalidPort => "port must be 1 through 65535",
-                        error.InvalidAddress => "use a numeric IPv4 address",
-                        error.InvalidSocketPath => "use an absolute Unix socket pathname",
-                        error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
-                        error.SocketPeerNotOwner => "the socket peer is not running as this account",
-                        error.AttachTimedOut => "server did not complete the attach handshake in time",
-                        error.InvalidInputSize => "input must be 1 through 4096 bytes",
-                        error.ControlOutcomeUnknown => "control acknowledgment missing; verify state before retrying",
-                        error.TerminalBusy => "terminal busy; no change accepted",
-                        error.ChildClosed => "child closed; no change accepted",
-                        error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
-                        error.ControlFailed => "server could not apply the request",
-                        error.DisplayStalled => "display stopped draining the final view",
-                        else => @errorName(err),
                     };
-                    try reportError(init, "attach", message);
-                    return switch (err) {
-                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidRouteName, error.InvalidSocketPath => 2,
-                        else => 1,
+                    Attach.attach(
+                        init,
+                        address,
+                        if (call.option("input")) |value| value.text else null,
+                        if (call.option("resize")) |value| value.text else null,
+                        call.option("watch") != null,
+                        call.option("drive") != null,
+                        writer,
+                    ) catch |err| {
+                        const message = switch (err) {
+                            error.RouteUnknown => "Hopward does not know that route",
+                            error.InvalidRouteConfig => "invalid or unsupported Lua route configuration",
+                            error.InvalidPort => "port must be 1 through 65535",
+                            error.InvalidAddress => "use a numeric IPv4 address",
+                            error.InvalidSocketPath => "use an absolute Unix socket pathname",
+                            error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
+                            error.SocketPeerNotOwner => "the socket peer is not running as this account",
+                            error.AttachTimedOut => "server did not complete the attach handshake in time",
+                            error.InvalidInputSize => "input must be 1 through 4096 bytes",
+                            error.ControlOutcomeUnknown => "control acknowledgment missing; verify state before retrying",
+                            error.TerminalBusy => "terminal busy; no change accepted",
+                            error.ChildClosed => "child closed; no change accepted",
+                            error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
+                            error.ControlFailed => "server could not apply the request",
+                            error.DisplayStalled => "display stopped draining the final view",
+                            else => @errorName(err),
+                        };
+                        try reportError(init, "attach", message);
+                        return switch (err) {
+                            error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidSocketPath => 2,
+                            else => 1,
+                        };
                     };
                 },
                 .completion => switch (call.argument(0).?.asEnum(Shell).?) {
@@ -196,4 +208,8 @@ noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cl
     for (suggestions.candidates) |candidate| try records.writeStatic(candidate);
     try writer.writeAll(staging.buffered());
     return true;
+}
+
+test {
+    std.testing.refAllDecls(@import("RouteConfig.zig"));
 }

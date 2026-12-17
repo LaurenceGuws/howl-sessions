@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addImport("session_client", client);
     module.addImport("hopward", b.dependency("hopward", args).module("hopward"));
+    module.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
     const cli = b.addExecutable(.{ .name = "howl-session", .root_module = module });
     const options = b.addOptions();
@@ -39,6 +40,7 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the standalone CLI");
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the standalone CLI smoke checks");
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     const version_check = b.addRunArtifact(cli);
     version_check.addArg("--version");
     version_check.expectStdOutEqual(b.fmt("howl-session {s}\n", .{version}));
@@ -68,6 +70,11 @@ pub fn build(b: *std.Build) void {
     rejected.expectExitCode(2);
     rejected.expectStdErrMatch("invalid value for SHELL");
     tests.dependOn(&rejected.step);
+    const missing_route_config = b.addRunArtifact(cli);
+    missing_route_config.addArgs(&.{ "attach", "route", "lab/session" });
+    missing_route_config.expectExitCode(2);
+    missing_route_config.expectStdErrMatch("attach route requires --config");
+    tests.dependOn(&missing_route_config.step);
     const rejected_serve = b.addRunArtifact(cli);
     rejected_serve.addArg("serve");
     rejected_serve.expectExitCode(2);

@@ -5,8 +5,12 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .hopward = .{
-            .url = "git+https://github.com/LaurenceGuws/hopward.git#fe4fb4d167345c9af3cb89dbf1246dd99601b3c3",
-            .hash = "hopward-0.1.1-dev-fTqjH9L_BgDeTcumOAnWv5IelH6BiihjwAL3JLXsF6RI",
+            .url = "git+https://github.com/LaurenceGuws/hopward.git#24eb93c2efd1e377b944db29876dc413cda799c4",
+            .hash = "hopward-0.2.0-dev-fTqjH5XsAADq5Xuj4_wY17Tp4ULXVfdGuNvyzVtCuQ0a",
+        },
+        .lua_mod = .{
+            .url = "git+https://github.com/LaurenceGuws/lua-mod.git#39ce6a98c3716fd99b880f70668b2a8d0b32214e",
+            .hash = "lua_mod-0.1.0-dev-Y3AD4fcnAADvahzAvA88UbfSxNt6sQ2H2t7GyvJ7f53p",
         },
         .cli_mod = .{
             .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0",

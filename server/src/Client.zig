@@ -25,14 +25,10 @@ pub const Snapshot = struct {
 /// Optional single control request after the initial snapshot.
 pub const Action = union(enum) { observe, input: []const u8, resize: Wire.Size };
 
-/// Connects, sends the versioned attach request, and reads one bounded snapshot.
-pub fn attach(allocator: std.mem.Allocator, endpoint: Socket.Endpoint, action: Action, timeout_ms: u32) !Snapshot {
+/// Attaches on a borrowed connected descriptor. The transport owner closes it.
+pub fn attach(allocator: std.mem.Allocator, fd: linux.fd_t, action: Action, deadline: Socket.Deadline) !Snapshot {
     if (action == .input and (action.input.len == 0 or action.input.len > Wire.max_input_bytes))
         return error.InvalidInputSize;
-    const deadline = try Socket.Deadline.start(timeout_ms);
-    const fd = try connect(endpoint, deadline);
-    defer Socket.close(fd);
-
     try writeAll(fd, deadline, &Wire.attach);
     var bytes: Wire.HeaderBytes = undefined;
     try readAll(fd, deadline, &bytes);
@@ -54,19 +50,10 @@ pub const Watch = struct {
     revision: u64 = 0,
     pending: bool = false,
 
-    /// Opens the read-only watch mode. It never submits a control request.
-    pub fn open(endpoint: Socket.Endpoint) !Watch {
-        const deadline = try Socket.Deadline.start(3000);
-        const fd = try connect(endpoint, deadline);
-        errdefer Socket.close(fd);
+    /// Starts read-only watch mode on a borrowed connected descriptor.
+    pub fn open(fd: linux.fd_t, deadline: Socket.Deadline) !Watch {
         try writeAll(fd, deadline, &Wire.watch);
         return .{ .fd = fd, .first_deadline = deadline };
-    }
-
-    /// Closes the connection independently of the terminal.
-    pub fn deinit(self: *Watch) void {
-        Socket.close(self.fd);
-        self.* = undefined;
     }
 
     /// Waits for a change without idle polling; a started frame has a deadline.
@@ -83,7 +70,7 @@ pub const Watch = struct {
                     error.PeerClosed => return null,
                     else => return err,
                 };
-                const count = linux.recvfrom(self.fd, &bytes, 1, 0, null, null);
+                const count = linux.recvfrom(self.fd, &bytes, 1, linux.MSG.DONTWAIT, null, null);
                 switch (linux.errno(count)) {
                     .AGAIN, .INTR => continue,
                     .SUCCESS => if (count == 0) return null,
@@ -115,16 +102,13 @@ pub const Watch = struct {
     }
 };
 
-/// Opens duplex mode with the ordinary attachment handshake deadline.
-pub fn openDrive(endpoint: Socket.Endpoint) !linux.fd_t {
-    const deadline = try Socket.Deadline.start(3000);
-    const fd = try connect(endpoint, deadline);
-    errdefer Socket.close(fd);
+/// Starts duplex mode on a borrowed connected descriptor.
+pub fn startDrive(fd: linux.fd_t, deadline: Socket.Deadline) !void {
     try writeAll(fd, deadline, &Wire.drive);
-    return fd;
 }
 
-fn connect(endpoint: Socket.Endpoint, deadline: Socket.Deadline) !linux.fd_t {
+/// Opens a direct endpoint. The caller owns the resulting descriptor.
+pub fn connect(endpoint: Socket.Endpoint, deadline: Socket.Deadline) !linux.fd_t {
     const fd = try Socket.connect(endpoint);
     errdefer Socket.close(fd);
 
@@ -166,7 +150,7 @@ fn writeAll(fd: linux.fd_t, deadline: Socket.Deadline, bytes: []const u8) !void 
     var request = bytes;
     while (request.len != 0) {
         try wait(fd, linux.POLL.OUT, deadline);
-        const sent = linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0);
+        const sent = linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
         switch (linux.errno(sent)) {
             .SUCCESS => {
                 if (sent == 0) return error.PeerClosed;
@@ -182,7 +166,7 @@ fn readAll(fd: linux.fd_t, deadline: Socket.Deadline, output: []u8) !void {
     var remaining = output;
     while (remaining.len != 0) {
         try wait(fd, linux.POLL.IN, deadline);
-        const count = linux.recvfrom(fd, remaining.ptr, remaining.len, 0, null, null);
+        const count = linux.recvfrom(fd, remaining.ptr, remaining.len, linux.MSG.DONTWAIT, null, null);
         switch (linux.errno(count)) {
             .SUCCESS => {
                 if (count == 0) return error.PeerClosed;

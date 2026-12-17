@@ -98,16 +98,31 @@ not change local tty modes. EOF on stdin stops forwarding, not the child.
 Disconnect never replays input. Live resize and terminal-style rendering
 are not part of this cut.
 
-To attach using an already active Hopward route:
+To attach through a named route, give the CLI its own bounded, startup-only
+Lua catalog:
 
-    howl-session attach route lab/session --drive
+    howl-session attach route lab/session --config routes.lua --drive
 
-The Linux host resolves the named route once per invocation using the local
-Hopward control socket. It uses the resident's loaded plan, does not read
-disk config, and never starts or changes a route. A returned loopback endpoint
-is not proof the destination is healthy; the normal Sessions handshake must
-still succeed. No direct-address fallback or automatic retry is attempted.
-Use a Hopward resident that supports the typed endpoint query.
+    return {
+      transports = { lab = { kind = "direct" } },
+      routes = {
+        ["lab/session"] = { transport = "lab", destination_host = "127.0.0.1", destination_port = 4712 },
+      },
+    }
+
+A transport is either direct loopback or SSH. For SSH use
+{ kind = "ssh", ssh_alias = "my-openssh-alias" } and the destination reachable
+from that SSH host. OpenSSH uses the normal user trust configuration, or an
+explicit absolute --ssh-config path when supplied. No listening port is
+created on the client. SSH routes use OpenSSH -W for TCP only; they do not
+forward Unix sockets or enable an external Sessions listener.
+
+The CLI validates and copies the named route catalog, closes Lua, and borrows
+the connected stream from the pinned Hopward library for one attachment.
+The same wire operations serve observe, input, resize, watch and drive. The
+connection and any OpenSSH process belong to this invocation: no resident,
+shared route state, fallback, or retry. A connection attempt is not proof of
+a successful Sessions handshake.
 
 For same-account use, put the socket in an existing private directory owned
 by the account, preferably under its OS-managed runtime directory:
@@ -117,6 +132,10 @@ by the account, preferably under its OS-managed runtime directory:
 Start with that Lua config, then attach with:
 
     howl-session attach socket /run/user/1000/howl-private/session.sock --drive
+
+This Unix path also works with an operator-provisioned private OpenSSH
+StreamLocal forward and remains separate from attach route. Its same-account
+checks and the server listener admission policy are unchanged.
 
 This mode opens no TCP listener. The server creates a mode-0600 socket, checks
 the peer UID, and refuses any occupied pathname. The client also checks the

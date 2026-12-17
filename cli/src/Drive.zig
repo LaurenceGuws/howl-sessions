@@ -35,9 +35,8 @@ output_sent: usize = 0,
 drain_until: ?Socket.Deadline = null,
 
 /// Runs the client without changing local tty modes or inherited file flags.
-pub fn run(init: std.process.Init, endpoint: Socket.Endpoint) !void {
-    const fd = try Client.openDrive(endpoint);
-    defer Socket.close(fd);
+pub fn run(init: std.process.Init, fd: linux.fd_t, deadline: Socket.Deadline) !void {
+    try Client.startDrive(fd, deadline);
     const stdout = std.Io.File.stdout();
     const kind = (try stdout.stat(init.io)).kind;
     // Reopen pipes and terminals as a separate open file description so
@@ -129,7 +128,7 @@ fn readSocket(self: *Drive) !void {
         .result => self.header[0..@sizeOf(Wire.ResultBytes)],
     };
     const tail = target[self.received..];
-    const read = linux.recvfrom(self.socket, tail.ptr, tail.len, 0, null, null);
+    const read = linux.recvfrom(self.socket, tail.ptr, tail.len, linux.MSG.DONTWAIT, null, null);
     switch (linux.errno(read)) {
         .AGAIN, .INTR => return,
         .SUCCESS => {},
@@ -228,7 +227,7 @@ fn writeSocket(self: *Drive) !void {
         .seen => &self.seen,
     };
     const tail = bytes[self.sent..];
-    const written = linux.sendto(self.socket, tail.ptr, tail.len, linux.MSG.NOSIGNAL, null, 0);
+    const written = linux.sendto(self.socket, tail.ptr, tail.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
     switch (linux.errno(written)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (written == 0) return error.PeerClosed,
