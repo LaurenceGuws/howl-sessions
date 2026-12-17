@@ -22,8 +22,8 @@ loop; only the PTY observes and reaps the child. Local input is a single
 4 KiB slot, ordered between older and newer VT replies. Resize prepares the
 VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 
-`src/Loopback.zig` adds a single-peer integration test on an ephemeral
-`127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
+`src/Server.zig` takes an explicit IPv4 bind endpoint. Its single-peer
+integration test uses an ephemeral `127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
 The first peer disconnects, local input advances the detached child, and a
 new TCP connection sees the newer row and the same child PID. The test admits
 no network input and chooses no product wire format. There is no installed

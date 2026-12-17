@@ -22,16 +22,16 @@ pub fn build(b: *std.Build) void {
         .root_module = terminal,
     });
 
-    const loopback = b.addTest(.{
-        .name = "session-loopback",
+    const server = b.addTest(.{
+        .name = "session-server",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/Loopback.zig"),
+            .root_source_file = b.path("src/Server.zig"),
             .target = target,
             .optimize = optimize,
             .single_threaded = true,
         }),
     });
-    loopback.root_module.addImport("session_terminal", terminal);
+    server.root_module.addImport("session_terminal", terminal);
 
     const cli = b.addExecutable(.{
         .name = "howl-session",
@@ -65,12 +65,12 @@ pub fn build(b: *std.Build) void {
     audit.setCwd(b.path("."));
     const check = b.step("check", "Compile the terminal tests and audit owned Zig");
     check.dependOn(&integration.step);
-    check.dependOn(&loopback.step);
+    check.dependOn(&server.step);
     check.dependOn(&audit.step);
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the terminal integration tests");
     tests.dependOn(&b.addRunArtifact(integration).step);
-    tests.dependOn(&b.addRunArtifact(loopback).step);
+    tests.dependOn(&b.addRunArtifact(server).step);
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },

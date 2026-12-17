@@ -1,6 +1,6 @@
-//! Single-terminal loopback qualification. The peer only borrows a terminal:
+//! Single-terminal TCP server for the reconnect qualification. The peer only borrows a terminal:
 //! connecting takes one owned ASCII row snapshot, not a product wire contract.
-const Loopback = @This();
+const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
 const Terminal = @import("session_terminal");
@@ -20,15 +20,16 @@ listener: linux.fd_t,
 address: linux.sockaddr.in,
 peer: ?Peer = null,
 
-/// Binds only 127.0.0.1, on an OS-selected port, for a preexisting terminal.
-pub fn init(terminal: *Terminal) !Loopback {
+/// Binds an explicit IPv4 address and port for a preexisting terminal.
+/// Port zero asks the OS to choose a free port.
+pub fn init(terminal: *Terminal, endpoint: std.Io.net.Ip4Address) !Server {
     const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
     const listener: linux.fd_t = @intCast(opened);
     errdefer close(listener);
     var address: linux.sockaddr.in = .{
-        .port = 0,
-        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        .port = std.mem.nativeToBig(u16, endpoint.port),
+        .addr = @bitCast(endpoint.bytes),
     };
     // zig-audit: acknowledge ptr_cast
     // reason: Linux expects a generic sockaddr pointer with the exact sockaddr.in storage and length passed here.
@@ -43,7 +44,7 @@ pub fn init(terminal: *Terminal) !Loopback {
 }
 
 /// Releases the sockets and wake source, never the terminal.
-pub fn deinit(self: *Loopback) void {
+pub fn deinit(self: *Server) void {
     self.detach();
     close(self.listener);
     self.wake.deinit();
@@ -51,7 +52,7 @@ pub fn deinit(self: *Loopback) void {
 }
 
 /// One bounded readiness turn. Terminal work does not require a socket event.
-pub fn step(self: *Loopback, timeout_ms: i32) !void {
+pub fn step(self: *Server, timeout_ms: i32) !void {
     var fds = [_]linux.pollfd{
         try self.terminal.pollMaster(),
         .{ .fd = self.wake.fd, .events = linux.POLL.IN },
@@ -78,7 +79,7 @@ pub fn step(self: *Loopback, timeout_ms: i32) !void {
     if (listening & linux.POLL.IN != 0) try self.accept();
 }
 
-fn accept(self: *Loopback) !void {
+fn accept(self: *Server) !void {
     const result = linux.accept4(self.listener, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
     switch (linux.errno(result)) {
         .SUCCESS => {},
@@ -103,7 +104,7 @@ fn accept(self: *Loopback) !void {
     self.peer = .{ .fd = fd, .frame = frame };
 }
 
-fn servicePeer(self: *Loopback, ready: i16) void {
+fn servicePeer(self: *Server, ready: i16) void {
     const peer = if (self.peer) |*peer| peer else return;
     if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) {
         self.detach();
@@ -133,7 +134,7 @@ fn servicePeer(self: *Loopback, ready: i16) void {
     }
 }
 
-fn detach(self: *Loopback) void {
+fn detach(self: *Server) void {
     if (self.peer) |peer| close(peer.fd);
     self.peer = null;
 }
@@ -166,7 +167,7 @@ test "loopback reconnect observes the same child after canonical progress while 
     });
     defer terminal.deinit();
 
-    var loop = try Loopback.init(&terminal);
+    var loop = try Server.init(&terminal, .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 });
     defer loop.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&loop.address.addr));
 
@@ -220,7 +221,7 @@ fn connect(address: *const linux.sockaddr.in) !linux.fd_t {
     return fd;
 }
 
-fn receiveFrame(loop: *Loopback, fd: linux.fd_t) !Frame {
+fn receiveFrame(loop: *Server, fd: linux.fd_t) !Frame {
     var frame: Frame = undefined;
     var received: usize = 0;
     for (0..120) |_| {
@@ -240,7 +241,7 @@ fn receiveFrame(loop: *Loopback, fd: linux.fd_t) !Frame {
     return error.FrameTimeout;
 }
 
-fn waitForRow(loop: *Loopback, prefix: []const u8) !void {
+fn waitForRow(loop: *Server, prefix: []const u8) !void {
     for (0..120) |_| {
         const view = loop.terminal.observation().semanticView(0);
         var match = true;
