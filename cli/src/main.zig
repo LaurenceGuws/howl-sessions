@@ -2,7 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
-const Host = @import("session_linux_host");
+const Attach = @import("Attach.zig");
 
 const Action = enum { attach, attach_route, attach_socket, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach, .attach_route, .attach_socket => Host.attach(
+                .attach, .attach_route, .attach_socket => Attach.attach(
                     init,
                     switch (call.action) {
                         .attach => .{ .tcp = .{ .host = call.argument(0).?.text, .port = call.argument(1).?.unsigned } },

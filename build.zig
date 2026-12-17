@@ -7,15 +7,15 @@ pub fn build(b: *std.Build) void {
         .optimize = b.standardOptimizeOption(.{}),
     };
     const server = b.dependency("server", args);
-    const host = b.dependency("host", args);
+    const cli = b.dependency("cli", args);
     const server_bin = server.artifact("howl-session-server");
-    const host_bin = host.artifact("howl-session");
+    const cli_bin = cli.artifact("howl-session");
     b.installArtifact(server_bin);
-    b.installArtifact(host_bin);
+    b.installArtifact(cli_bin);
 
     const check = b.step("check", "Compile the packages and audit the repository");
     const tests = b.step("test", "Run the package suites and local attach smoke");
-    for ([_]*std.Build.Dependency{ server, host }) |package| {
+    for ([_]*std.Build.Dependency{ server, cli }) |package| {
         check.dependOn(&package.builder.top_level_steps.get("check").?.step);
         tests.dependOn(&package.builder.top_level_steps.get("test").?.step);
     }
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
     const smoke = b.addSystemCommand(&.{"/usr/bin/bash"});
     smoke.addFileArg(b.path("smoke.sh"));
     smoke.addArtifactArg(server_bin);
-    smoke.addArtifactArg(host_bin);
+    smoke.addArtifactArg(cli_bin);
     smoke.addFileArg(config);
     smoke.expectExitCode(0);
     tests.dependOn(&smoke.step);

@@ -5,9 +5,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const args = .{ .target = target, .optimize = optimize };
-    // zig-audit: acknowledge discard
-    // reason: register the public module for downstream builds without importing it into the server.
-    _ = b.addModule("client", .{ .root_source_file = b.path("src/Client.zig"), .target = target, .optimize = optimize });
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const version = (std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = @embedFile("build.zig.zon"),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| {
+        b.default_step.dependOn(&b.addFail(b.fmt("Cannot read package version: {t}", .{err})).step);
+        return;
+    }).version;
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -18,6 +26,9 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_vt", b.dependency("howl_vt", args).module("howl_vt"));
     module.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", version);
+    module.addOptions("build_options", options);
 
     const cli = b.addExecutable(.{ .name = "howl-session-server", .root_module = module });
     b.installArtifact(cli);
@@ -31,6 +42,10 @@ pub fn build(b: *std.Build) void {
     help.addArg("--help");
     help.expectStdOutMatch("howl-session-server");
     tests.dependOn(&help.step);
+    const version_check = b.addRunArtifact(cli);
+    version_check.addArg("--version");
+    version_check.expectStdOutEqual(b.fmt("howl-session-server {s}\n", .{version}));
+    tests.dependOn(&version_check.step);
     const configs = b.addWriteFiles();
     const local_config = configs.add("local.lua", "return {listen={host='127.0.0.1',port=0}}");
     const external_config = configs.add("external.lua", "return {listen={host='0.0.0.0',port=0}}");

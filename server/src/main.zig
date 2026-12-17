@@ -1,6 +1,7 @@
 //! Standalone server CLI. Its build never imports an attachment host.
 const std = @import("std");
 const cli = @import("cli");
+const build_options = @import("build_options");
 const Foreground = @import("Foreground.zig");
 const G = cli.Grammar(enum { serve });
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -29,7 +30,7 @@ pub fn main(init: std.process.Init) !u8 {
     const input: []const []const u8 = if (n == 0) &.{"--help"} else tokens[0..n];
     switch (G.parse(&root, input, &scratch, limits)) {
         .help => |scope| try G.writeHelp(scope, &out.interface, try cli.fileStyle(file, init.io, init.environ_map)),
-        .version => try out.interface.writeAll("howl-session-server 0.0.0\n"),
+        .version => try out.interface.print("{s} {s}\n", .{ root.name, build_options.version }),
         .invoke => |call| return Foreground.serve(init, call.option("config").?.text, call.forwarded, &out.interface) catch |err| {
             var buf: [1024]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(init.io, &buf);

@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .server = .{ .path = "server" },
-        .host = .{ .path = "hosts/linux" },
+        .cli = .{ .path = "cli" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", "smoke.sh", "server", "hosts" },
+    .paths = .{ "build.zig", "build.zig.zon", ".zigversion", ".zig-audit.json", "README.md", "AGENTS.md", "decisionlog.md", "smoke.sh", "server", "cli" },
 }

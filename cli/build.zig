@@ -1,33 +1,51 @@
-//! Linux host composition. No server, PTY, VT or Lua dependency.
+//! Builds the command-line frontend against the Sessions client module.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const args = .{ .target = target, .optimize = optimize };
-    const client = b.dependency("server", args).module("client");
-    const host = b.addModule("host", .{ .root_source_file = b.path("src/Attach.zig"), .target = target, .optimize = optimize, .single_threaded = true });
-    host.addImport("session_client", client);
-    host.addImport("hopward", b.dependency("hopward", args).module("hopward"));
-    const cli = b.addExecutable(.{ .name = "howl-session", .root_module = b.createModule(.{
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const version = (std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = @embedFile("build.zig.zon"),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| {
+        b.default_step.dependOn(&b.addFail(b.fmt("Cannot read package version: {t}", .{err})).step);
+        return;
+    }).version;
+    // Compile the server-owned client source without resolving the server package.
+    const client = b.createModule(.{
+        .root_source_file = b.path("../server/src/Client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
-    }) });
-    cli.root_module.addImport("session_linux_host", host);
-    cli.root_module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
+    });
+    module.addImport("session_client", client);
+    module.addImport("hopward", b.dependency("hopward", args).module("hopward"));
+    module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
+    const cli = b.addExecutable(.{ .name = "howl-session", .root_module = module });
     const options = b.addOptions();
-    options.addOption([]const u8, "version", "0.0.0");
+    options.addOption([]const u8, "version", version);
     cli.root_module.addOptions("build_options", options);
     b.installArtifact(cli);
-    const check = b.step("check", "Compile the standalone Linux host");
+    const check = b.step("check", "Compile the standalone CLI");
     check.dependOn(&cli.step);
-    const tests = b.step("test", "Run the standalone Linux host smoke");
+    const tests = b.step("test", "Run the standalone CLI smoke checks");
+    const version_check = b.addRunArtifact(cli);
+    version_check.addArg("--version");
+    version_check.expectStdOutEqual(b.fmt("howl-session {s}\n", .{version}));
+    tests.dependOn(&version_check.step);
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },
-        .{ &.{"--version"}, "0.0.0" },
         .{ &.{ "attach", "--help" }, "IPV4" },
         .{ &.{ "attach", "route", "--help" }, "ROUTE" },
         .{ &.{ "attach", "socket", "--help" }, "PATH" },

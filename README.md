@@ -15,19 +15,19 @@ The local Linux terminal uses published Howl PTY `0.1.7-dev.1` and Howl VT
 zig build check test
 ```
 
-`server/Terminal.zig` owns the child PTY and canonical VT. It completes only after
+`server/src/Terminal.zig` owns the child PTY and canonical VT. It completes only after
 child exit and output drain. It keeps reading during reply backpressure and
 accounts for writes the master did not accept at hangup. SIGCHLD wakes the
 loop; only the PTY observes and reaps the child. Local input is a single
 4 KiB slot, ordered between older and newer VT replies. Resize prepares the
 VT, updates the PTY, then commits the VT. A timeout leaves the terminal owned.
 
-`server/Server.zig` takes an explicit IPv4 or Unix bind endpoint. Its single-peer
+`server/src/Server.zig` takes an explicit IPv4 or Unix bind endpoint. Its single-peer
 integration test uses an ephemeral `127.0.0.1` port. Each connection gets one copied ASCII row and its revision.
 The first peer disconnects, local input advances the detached child, and a
 new TCP connection sees the newer row and the same child PID. The test admits
 no terminal input and does not select a full-view wire encoding. There is no installed
-resident, external listener, standalone client, release or deployment.
+resident, external listener, release or deployment.
 
 The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
 5.5 patch release. It selects either an explicit IPv4 endpoint or a Unix socket.
@@ -40,10 +40,10 @@ accepted as config data; the foreground command refuses them until peer
 authentication is implemented. The Lua
 VM exposes no standard libraries or host I/O to config, is budgeted, and
 closes before bind. The published lua-mod dependency owns protected execution,
-budgets, and typed table iteration; server/Config.zig owns the Sessions schema.
+budgets, and typed table iteration; server/src/Config.zig owns the Sessions schema.
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
-`zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
+`zig build install` stages both executables in `zig-out/bin/`.
 The host exposes help, version, grammar discovery and shell completion. Start the server with:
 
     zig-out/bin/howl-session-server --config server.lua -- /usr/bin/bash
@@ -138,16 +138,16 @@ are created, attached, detached, serviced, recovered and destroyed.
 
 - server/ owns the terminal lifecycle, configuration, sockets and wire
   contract. Its build produces **howl-session-server**.
-- server/src/Client.zig is the build's exported **client** module. It shares
+- server/src/Client.zig is the shared **client** module's entry point. It shares
   the wire and socket files with the server but imports no server
   implementation. The server executable does not import **Client.zig**.
-- hosts/linux/ consumes that client module and owns terminal input, display
+- cli/ consumes that client module and owns terminal input, display
   and its attach-only **howl-session** CLI. The host does not compile or link
-  the server, PTY, VT or Lua.
+  the server, PTY, VT or Lua, or resolve the server-only packages.
 - The top-level build stages both owner artifacts and runs their checks,
   repository audit, and a real host-to-server attach smoke.
 
-Run **zig build check test** at the checkout root or either build root. Run
+Run **zig build check test** at the checkout root or either build root.\nThe CLI build reads the server-owned client source from the same checkout. Run
 **zig build install** at the top level to stage both executables in
 **zig-out/bin/**, or at a build root to stage just its executable.
 
