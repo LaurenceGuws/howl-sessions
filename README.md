@@ -36,7 +36,11 @@ The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
 
 There is no implicit endpoint or DNS lookup. Literal non-loopback addresses are
 accepted as config data. Only the synthetic test binds a socket today. The Lua
-VM has no standard libraries or host I/O, is budgeted, and closes before bind.
+VM exposes no standard libraries or host I/O to config, is budgeted, and
+closes before bind. The private Lua debug hook raises only inside Lua's
+protected call. The reusable Zig module (`src/Lua.zig`) owns execution and
+typed table iteration; `src/Config.zig` owns the Sessions schema. The only
+C-facing source file is a header used to translate the upstream ABI.
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
