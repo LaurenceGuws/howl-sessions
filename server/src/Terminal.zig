@@ -106,8 +106,9 @@ pub fn resize(self: *Terminal, rows: u16, cols: u16) ResizeError!void {
 pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
     if (self.output_closed) if (self.child_exit) |status| return status;
     const deadline = try monotonicTime() + @as(u64, timeout_ms) * std.time.ns_per_ms;
-    var wake = try ChildWake.open(self);
+    var wake = try ChildWake.open();
     defer wake.deinit();
+    try self.observeChildExit();
     while (true) {
         if (self.output_closed) if (self.child_exit) |status| return status;
         const now = try monotonicTime();
@@ -123,7 +124,7 @@ pub fn runUntilExit(self: *Terminal, timeout_ms: u32) !ChildExit {
             .INTR => continue,
             else => return error.PollFailed,
         }
-        try wake.service(self, fds[1].revents);
+        if (try wake.consume(fds[1].revents)) try self.observeChildExit();
         try self.serviceMaster(fds[0].revents);
     }
 }
@@ -150,14 +151,14 @@ pub fn serviceMaster(self: *Terminal, ready: i16) !void {
         try self.readOutput(ready & (linux.POLL.HUP | linux.POLL.ERR) != 0);
 }
 
-/// Process signal wakeup for a single terminal on the sole Linux thread.
+/// Process signal wakeup shared by the PTYs on the sole Linux thread.
 /// The PTY, not the signal payload, is the authority for child status.
 pub const ChildWake = struct {
     fd: linux.fd_t,
     previous_mask: linux.sigset_t,
 
     /// Opens after spawning, so the child never inherits this signal mask.
-    pub fn open(terminal: *Terminal) !ChildWake {
+    pub fn open() !ChildWake {
         var mask = linux.sigemptyset();
         linux.sigaddset(&mask, .CHLD);
         var previous_mask: linux.sigset_t = undefined;
@@ -167,9 +168,6 @@ pub const ChildWake = struct {
         const opened = linux.signalfd(-1, &mask, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
         if (linux.errno(opened) != .SUCCESS) return error.SignalFdFailed;
         const fd: linux.fd_t = @intCast(opened);
-        errdefer closeFd(fd);
-        // Account for any exit that raced registration.
-        try terminal.observeChildExit();
         return .{ .fd = fd, .previous_mask = previous_mask };
     }
 
@@ -180,20 +178,19 @@ pub const ChildWake = struct {
         self.* = undefined;
     }
 
-    /// Consumes a signal wake, then asks the PTY about its child.
-    pub fn service(self: *const ChildWake, terminal: *Terminal, ready: i16) !void {
+    /// Consumes one wake. The caller then asks every owned PTY about its child.
+    pub fn consume(self: *const ChildWake, ready: i16) !bool {
         if (ready & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)
             return error.SignalFdFailed;
-        if (ready & linux.POLL.IN == 0) return;
+        if (ready & linux.POLL.IN == 0) return false;
         var info: linux.signalfd_siginfo = undefined;
         const bytes = std.mem.asBytes(&info);
         const read = linux.read(self.fd, bytes.ptr, bytes.len);
         switch (linux.errno(read)) {
-            .SUCCESS => if (read != bytes.len) return error.SignalFdFailed,
-            .INTR, .AGAIN => {},
+            .SUCCESS => if (read == bytes.len) return true else return error.SignalFdFailed,
+            .INTR, .AGAIN => return false,
             else => return error.SignalFdFailed,
         }
-        try terminal.observeChildExit();
     }
 
     fn restoreMask(mask: *const linux.sigset_t) void {
@@ -207,7 +204,8 @@ pub const ChildWake = struct {
     }
 };
 
-fn observeChildExit(self: *Terminal) !void {
+/// Refreshes cached status by asking only this terminal's PTY process.
+pub fn observeChildExit(self: *Terminal) !void {
     if (self.child_exit != null) return;
     switch (try self.process.observeChild()) {
         .running => {},

@@ -50,21 +50,23 @@ Start the local server on its default private Unix socket:
 
 Pass **--config server.lua** only when selecting a different bind endpoint.
 
-The command prints its actual endpoint and runs a single child in the
-foreground. It exits with the child's status after draining output.
-SIGINT/SIGTERM close the listener and release the child. A separate command
-can read one development snapshot from the printed endpoint:
+The command prints its actual endpoint and starts one terminal by default.
+Use `--terminals 2` before `--` to start two independent PTYs with the same
+command (up to 16). The foreground server exits with the last retired
+child's status after draining its output. SIGINT/SIGTERM close the listener
+and release all children. A separate command can read a snapshot:
 
     zig-out/bin/howl-session attach
 
-The versioned handshake must finish before any snapshot is sent. Version 6
+The versioned handshake must finish before any snapshot is sent. Version 7
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
-Up to four pending TCP sockets may finish a hello, each with a three-second
-deadline. A complete valid hello claims the single attachment and closes
-the other pending sockets. A TCP connect alone never claims it.
-The server holds one owned frame with a send deadline. Styling and line
+Up to four pending connections can complete a hello, each with a three-second
+deadline. A complete valid hello claims at most one attachment on its
+selected terminal; it does not close other pending connections. A connect
+alone never claims it. Each attachment holds at most one owned snapshot
+with a send deadline. Styling and line
 presentation are not encoded yet. Plain attach is read-only. Use an optional
 literal input chunk to queue one request on the same attachment:
 
@@ -170,13 +172,12 @@ with one-shot input or resize and with watch. A missing ID fails without
 attaching or submitting input. IDs are scoped to the selected server run;
 run `ls` again after switching servers or restarting one.
 
-The foreground entrypoint currently bootstraps **one session with one
-terminal**. Omitting `--terminal` selects that terminal.
-With --name work that means the work session with one terminal (ID 1).
-A configured listener bootstraps the default session. The named-socket CLI
-below is still the development
-entrypoint. Inventory can report the hierarchy, but running more than one
-terminal on a single server is a later step. No new Lua keys are required.
+The foreground entrypoint bootstraps one session with one or more terminals.
+Omitting `--terminal` selects the first live terminal in session order.
+When a child exits, its terminal is removed after output and any final
+watch view drain. The remaining tabs compact without changing IDs and can
+be driven or watched independently. Multiple sessions and creating
+terminals after startup are not exposed yet. No new Lua keys are required.
 
 ## Local lifecycle and inventory
 
@@ -196,7 +197,7 @@ Inventory lists the selected server's sessions, stable terminal IDs, and
 effective tab captions in order. **--label** on server startup sets a
 shared caption; otherwise inventory reads the current VT title, with
 termN as the fallback. Inventory is a snapshot, not a subscription or
-rename API. The foreground server still boots one terminal.
+rename API. A startup label applies to the first terminal only.
 
 ## Source and build owners
 

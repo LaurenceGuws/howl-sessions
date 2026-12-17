@@ -260,3 +260,13 @@ default behavior. A missing explicit ID has its own refusal and never falls
 back to the bootstrap terminal, even when a controller is already attached.
 IDs still belong to a single server run, not a tab position or a restart-stable
 handle. This change does not add another PTY to the foreground reactor.
+
+## Service each live terminal on one foreground readiness loop
+
+Bootstrap one session with a bounded number of PTYs running the supplied argv.
+Attach state belongs to each terminal entry, and the reactor polls each PTY and
+its attachment independently. One SIGCHLD descriptor is a wakeup, not a
+terminal identity: on a wake, ask every owned PTY for its status. Drain a
+terminal's final output and watch before removing it; other IDs, children
+and attachments stay intact. The last retired child supplies the foreground
+exit status. No runtime spawn API, daemon, or remote rollout is introduced.

@@ -1,4 +1,4 @@
-//! Owns sessions and their terminals. The foreground wire loop currently serves one terminal.
+//! Owns sessions and services each terminal and attachment on one readiness loop.
 const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
@@ -58,10 +58,29 @@ const Session = struct {
         id: TerminalId,
         terminal: *Terminal,
         label: Protocol.Inventory.Caption = .{},
+        peer: ?Peer = null,
 
-        fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+        fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
+            self.detach(allocator);
             self.terminal.deinit();
             allocator.destroy(self.terminal);
+        }
+
+        fn detach(self: *Entry, allocator: std.mem.Allocator) void {
+            const peer = self.peer orelse return;
+            if (peer.frame) |frame| allocator.free(frame);
+            Socket.close(peer.fd);
+            self.peer = null;
+        }
+
+        fn completed(self: *const Entry) ?Terminal.ChildExit {
+            const result = self.terminal.child_exit orelse return null;
+            if (!self.terminal.output_closed) return null;
+            if (self.peer) |peer| {
+                if (peer.watch and (peer.drive_receipt or peer.phase != .watch_idle or
+                    peer.revision != self.terminal.observation().semanticSequence())) return null;
+            }
+            return result;
         }
     };
 
@@ -75,14 +94,15 @@ const Session = struct {
     fn remove(self: *Session, allocator: std.mem.Allocator, id: TerminalId) bool {
         for (self.terminals.items, 0..) |entry, index| {
             if (entry.id != id) continue;
-            self.terminals.orderedRemove(index).deinit(allocator);
+            var entry_to_remove = self.terminals.orderedRemove(index);
+            entry_to_remove.deinit(allocator);
             return true;
         }
         return false;
     }
 
     fn deinit(self: *Session, allocator: std.mem.Allocator) void {
-        for (self.terminals.items) |entry| entry.deinit(allocator);
+        for (self.terminals.items) |*entry| entry.deinit(allocator);
         self.terminals.deinit(allocator);
     }
 };
@@ -104,7 +124,7 @@ const Sessions = struct {
         try self.items.append(allocator, .{ .name = name });
     }
 
-    fn startTerminal(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName, options: Terminal.StartOptions) !Session.Entry {
+    fn startTerminal(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName, options: Terminal.StartOptions) !*Session.Entry {
         const index = self.find(name.slice()) orelse return error.SessionMissing;
         const session = &self.items.items[index];
         if (session.terminals.items.len == max_terminals_per_session) return error.TerminalLimit;
@@ -117,7 +137,7 @@ const Sessions = struct {
         const entry: Session.Entry = .{ .id = @fromBackingInt(@intCast(next)), .terminal = terminal };
         session.terminals.appendAssumeCapacity(entry);
         self.last_terminal_id = next;
-        return entry;
+        return &session.terminals.items[session.terminals.items.len - 1];
     }
 
     fn remove(self: *Sessions, allocator: std.mem.Allocator, name: []const u8) bool {
@@ -125,6 +145,17 @@ const Sessions = struct {
         var session = self.items.swapRemove(index);
         session.deinit(allocator);
         return true;
+    }
+
+    fn select(self: *Sessions, terminal: ?u64) ?*Session.Entry {
+        for (self.items.items) |*session| {
+            for (session.terminals.items) |*entry| {
+                if (terminal != null and @backingInt(entry.id) != terminal.?) continue;
+                if (entry.terminal.output_closed and entry.terminal.child_exit != null) continue;
+                return entry;
+            }
+        }
+        return null;
     }
 
     fn inventoryFrame(self: *const Sessions, allocator: std.mem.Allocator) ![]u8 {
@@ -162,79 +193,105 @@ const Sessions = struct {
 
 allocator: std.mem.Allocator,
 sessions: Sessions,
-// Borrowed from the owned model for the current single-terminal wire loop.
-terminal: *Terminal,
 wake: Terminal.ChildWake,
 listener: Socket.Listener,
 hellos: [hello_capacity]?Hello = @splat(null),
-peer: ?Peer = null,
 last_attachment: u64 = 0,
+last_exit: Terminal.ChildExit = .{ .code = 0 },
 named_management: bool = false,
 
 fn initTest(allocator: std.mem.Allocator, address: Socket.Endpoint, options: Terminal.StartOptions) !Server {
     var listener = try openListener(address);
     errdefer listener.deinit();
-    return ownListener(allocator, listener, try Socket.SessionName.parse("test"), options, .{});
+    return ownListener(allocator, listener, try Socket.SessionName.parse("test"), options, .{}, 1);
 }
 
-/// Reserves the endpoint before launching a child.
+/// Reserves the endpoint before launching any child.
 pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
     return Socket.Listener.open(address, hello_capacity);
 }
 
-/// On success, owns the listener and the bootstrap session's terminal.
-pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Protocol.Inventory.Caption) !Server {
+/// On success, owns the listener and the bootstrap session's terminals.
+pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions, label: Protocol.Inventory.Caption, count: usize) !Server {
+    if (count == 0 or count > max_terminals_per_session) return error.InvalidTerminalCount;
     var sessions: Sessions = .{};
     errdefer sessions.deinit(allocator);
     try sessions.create(allocator, session_name);
-    const terminal = (try sessions.startTerminal(allocator, session_name, options)).terminal;
-    sessions.items.items[0].terminals.items[0].label = label;
-    const wake = try Terminal.ChildWake.open(terminal);
-    return .{ .allocator = allocator, .sessions = sessions, .terminal = terminal, .wake = wake, .listener = listener };
+    for (0..count) |index| {
+        const entry = try sessions.startTerminal(allocator, session_name, options);
+        if (index == 0) entry.label = label;
+    }
+    const entries = sessions.items.items[0].terminals.items;
+    var wake = try Terminal.ChildWake.open();
+    errdefer wake.deinit();
+    // A child may already have exited before the signal mask was installed.
+    for (entries) |entry| try entry.terminal.observeChildExit();
+    return .{ .allocator = allocator, .sessions = sessions, .wake = wake, .listener = listener };
 }
 
-/// Releases attachment, listener and wake owners before the session tree.
+/// Releases pending sockets, the listener, and the owned terminals.
 pub fn deinit(self: *Server) void {
-    self.detach();
     for (&self.hellos) |*slot| self.closeHello(slot);
     self.listener.deinit();
-    self.wake.deinit();
     self.sessions.deinit(self.allocator);
+    self.wake.deinit();
     self.* = undefined;
 }
 
-/// Result of one service turn, including a caller-owned shutdown wake.
-pub const Turn = enum { more, stop, retire };
-
-/// Keeps the foreground process alive only while an attached watch has a final
-/// frame to send or await. An unresponsive watcher still has its turn deadline.
-pub fn watchPending(self: *const Server) bool {
-    const peer = self.peer orelse return false;
-    return peer.watch and (peer.drive_receipt or peer.phase != .watch_idle or peer.revision != self.terminal.observation().semanticSequence());
-}
+/// Result of one readiness turn.
+pub const Turn = union(enum) { more, stop, retire, finished: Terminal.ChildExit };
 
 /// One bounded readiness turn. Terminal work does not require a socket event.
 pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
-    if (self.peer) |*peer| if (peer.phase == .watch_idle and
-        peer.revision != self.terminal.observation().semanticSequence())
-    {
-        try self.queueSnapshot(peer);
-    };
     var wait_ms = timeout_ms;
-    if (self.peer) |peer| {
-        const limit = try peerWait(&peer);
-        if (limit == 0) self.detach() else if (limit > 0)
-            wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
+    const disabled: linux.pollfd = .{ .fd = -1, .events = 0 };
+    var fds: [3 + hello_capacity + 2 * max_sessions * max_terminals_per_session]linux.pollfd = undefined;
+    fds[0] = .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN };
+    fds[1] = .{ .fd = self.wake.fd, .events = linux.POLL.IN };
+    fds[2] = .{ .fd = self.listener.fd, .events = linux.POLL.IN };
+    const hello_fds = fds[3..][0..hello_capacity];
+    var end: usize = 3 + hello_capacity;
+
+    for (self.sessions.items.items) |*session| {
+        var index: usize = 0;
+        while (index < session.terminals.items.len) {
+            const entry = &session.terminals.items[index];
+            if (entry.peer) |*peer| {
+                if (peer.phase == .watch_idle and peer.revision != entry.terminal.observation().semanticSequence())
+                    try self.queueSnapshot(entry, peer);
+            }
+            if (entry.peer) |*peer| {
+                const limit = try peerWait(peer);
+                if (limit == 0) entry.detach(self.allocator) else if (limit > 0)
+                    wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
+            }
+            // A timed-out peer may have been the final owner keeping a
+            // drained terminal alive. Retire it before blocking in poll.
+            if (entry.completed()) |result| {
+                self.last_exit = result;
+                var retired = session.terminals.orderedRemove(index);
+                retired.deinit(self.allocator);
+                continue;
+            }
+            fds[end] = try entry.terminal.pollMaster();
+            fds[end + 1] = disabled;
+            if (entry.peer) |peer| {
+                const frame_writable = peer.phase == .snapshot or peer.phase == .result;
+                const readable = if (peer.drive) !peer.drive_receipt else !frame_writable;
+                const writable = frame_writable or peer.drive_receipt;
+                fds[end + 1] = .{
+                    .fd = peer.fd,
+                    .events = (if (readable) @as(i16, linux.POLL.IN) else 0) |
+                        (if (writable) @as(i16, linux.POLL.OUT) else 0),
+                };
+            }
+            end += 2;
+            index += 1;
+        }
     }
-    var fds = [_]linux.pollfd{
-        try self.terminal.pollMaster(),
-        .{ .fd = self.wake.fd, .events = linux.POLL.IN },
-        .{ .fd = self.listener.fd, .events = linux.POLL.IN },
-        .{ .fd = -1, .events = 0 },
-        .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN },
-    } ++ @as([hello_capacity]linux.pollfd, @splat(.{ .fd = -1, .events = 0 }));
-    const hello_fds = fds[5..];
+    if (end == 3 + hello_capacity) return .{ .finished = self.last_exit };
     for (&self.hellos, hello_fds) |*slot, *observed| {
+        observed.* = disabled;
         const hello = slot.* orelse continue;
         const limit = try hello.deadline.remaining();
         if (limit == 0) {
@@ -244,31 +301,26 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
         observed.* = .{ .fd = hello.fd, .events = if (hello.reply == null) linux.POLL.IN else linux.POLL.OUT };
     }
-    if (self.peer) |peer| {
-        const frame_writable = peer.phase == .snapshot or peer.phase == .result;
-        const readable = if (peer.drive) !peer.drive_receipt else !frame_writable;
-        const writable = frame_writable or peer.drive_receipt;
-        fds[3] = .{
-            .fd = peer.fd,
-            .events = (if (readable) @as(i16, linux.POLL.IN) else 0) |
-                (if (writable) @as(i16, linux.POLL.OUT) else 0),
-        };
-    }
-    switch (linux.errno(linux.poll(&fds, fds.len, wait_ms))) {
+    switch (linux.errno(linux.poll(&fds, end, wait_ms))) {
         .SUCCESS => {},
         .INTR => return .more,
         else => return error.PollFailed,
     }
 
-    if (fds[4].revents & linux.POLL.IN != 0) return .stop;
-    if (fds[4].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
+    if (fds[0].revents & linux.POLL.IN != 0) return .stop;
+    if (fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
         return error.ShutdownDescriptorFailed;
-    try self.wake.service(self.terminal, fds[1].revents);
-    try self.terminal.serviceMaster(fds[0].revents);
-    if (self.peer) |peer| if (try peerWait(&peer) == 0) {
-        self.detach();
+    const child_woke = try self.wake.consume(fds[1].revents);
+    var index: usize = 3 + hello_capacity;
+    for (self.sessions.items.items) |*session| for (session.terminals.items) |*entry| {
+        if (child_woke) try entry.terminal.observeChildExit();
+        try entry.terminal.serviceMaster(fds[index].revents);
+        if (entry.peer) |*peer| if (try peerWait(peer) == 0) {
+            entry.detach(self.allocator);
+        };
+        try self.servicePeer(entry, fds[index + 1].revents);
+        index += 2;
     };
-    try self.servicePeer(fds[3].revents);
     for (&self.hellos, hello_fds) |*slot, observed| {
         if (try self.serviceHello(slot, observed.revents)) return .retire;
     }
@@ -389,20 +441,15 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
     }
     if (hello.received != hello.bytes.len) return false;
     const request = Protocol.Attach.decode(kind.?, &hello.bytes);
-    if (request.terminal) |id| {
-        // The reactor still serves only the bootstrap terminal. Never use its
-        // default slot as a fallback for an explicit ID.
-        const session = &self.sessions.items.items[0];
-        if (session.find(@fromBackingInt(id)) != self.terminal) {
-            hello.reply = self.allocator.dupe(u8, &Protocol.terminal_missing) catch {
-                self.closeHello(slot);
-                return false;
-            };
-            hello.received = 0;
+    const entry = self.sessions.select(request.terminal) orelse {
+        hello.reply = self.allocator.dupe(u8, &Protocol.terminal_missing) catch {
+            self.closeHello(slot);
             return false;
-        }
-    }
-    if (self.peer != null) {
+        };
+        hello.received = 0;
+        return false;
+    };
+    if (entry.peer != null) {
         self.closeHello(slot);
         return false;
     }
@@ -410,19 +457,15 @@ fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !bool {
         self.closeHello(slot);
         return false;
     };
-    std.debug.assert(self.peer == null);
-    self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = request.kind != .once, .drive = request.kind == .drive };
+    entry.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = request.kind != .once, .drive = request.kind == .drive };
     self.last_attachment = attachment;
-    slot.* = null; // The active peer now owns this descriptor.
-    for (&self.hellos) |*other| {
-        if (other.*) |pending| if (pending.reply == null) self.closeHello(other);
-    }
-    try self.queueSnapshot(&self.peer.?);
+    slot.* = null; // This terminal now owns the descriptor.
+    try self.queueSnapshot(entry, &entry.peer.?);
     return false;
 }
 
-fn snapshot(self: *Server, attachment: u64) ![]u8 {
-    const observation = self.terminal.observation();
+fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
+    const observation = terminal.observation();
     const view = observation.semanticView(0);
     const count = try Protocol.gridCellCount(view.rows, view.cols);
     var bytes = try std.ArrayList(u8).initCapacity(self.allocator, @sizeOf(Protocol.HeaderBytes) + count * 2);
@@ -464,42 +507,42 @@ fn snapshot(self: *Server, attachment: u64) ![]u8 {
     return bytes.toOwnedSlice(self.allocator);
 }
 
-fn queueSnapshot(self: *Server, peer: *Peer) !void {
+fn queueSnapshot(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     peer.deadline = try Socket.Deadline.start(turn_ms);
-    peer.frame = self.snapshot(peer.attachment) catch {
-        self.detach();
+    peer.frame = self.snapshot(entry.terminal, peer.attachment) catch {
+        entry.detach(self.allocator);
         return;
     };
-    peer.revision = self.terminal.observation().semanticSequence();
+    peer.revision = entry.terminal.observation().semanticSequence();
     peer.phase = .snapshot;
 }
 
-fn servicePeer(self: *Server, ready: i16) !void {
-    const peer = if (self.peer) |*peer| peer else return;
+fn servicePeer(self: *Server, entry: *Session.Entry, ready: i16) !void {
+    const peer = if (entry.peer) |*peer| peer else return;
     if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) {
-        self.detach();
+        entry.detach(self.allocator);
         return;
     }
     if (peer.drive) {
-        if (ready & linux.POLL.IN != 0 and !peer.drive_receipt) try self.readDrive(peer);
-        const current = if (self.peer) |*present| present else return;
+        if (ready & linux.POLL.IN != 0 and !peer.drive_receipt) try self.readDrive(entry, peer);
+        const current = if (entry.peer) |*present| present else return;
         if (ready & linux.POLL.OUT != 0) {
             // Finish a partially sent snapshot before any receipt. An
             // untouched snapshot does not delay an input acceptance receipt.
             if (current.drive_receipt and (current.phase != .snapshot or current.sent == 0))
-                self.writeDriveReceipt(current)
+                self.writeDriveReceipt(entry, current)
             else if (current.phase == .snapshot)
-                try self.writePeer(current);
+                try self.writePeer(entry, current);
         }
         return;
     }
     switch (peer.phase) {
-        .snapshot, .result => if (ready & linux.POLL.OUT != 0) try self.writePeer(peer),
-        .request_header, .request_body, .watch_ack, .watch_idle => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
+        .snapshot, .result => if (ready & linux.POLL.OUT != 0) try self.writePeer(entry, peer),
+        .request_header, .request_body, .watch_ack, .watch_idle => if (ready & linux.POLL.IN != 0) try self.readPeer(entry, peer),
     }
 }
 
-fn readPeer(self: *Server, peer: *Peer) !void {
+fn readPeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.phase) {
         .request_header => peer.header[0..@sizeOf(Protocol.RequestBytes)],
         .watch_ack => peer.header[0..@sizeOf(Protocol.SeenBytes)],
@@ -512,11 +555,11 @@ fn readPeer(self: *Server, peer: *Peer) !void {
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (count == 0) {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
         else => {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
     }
@@ -527,15 +570,15 @@ fn readPeer(self: *Server, peer: *Peer) !void {
         .watch_ack => {
             const seen: Protocol.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
             if (!seen.matches(peer.header[0..@sizeOf(Protocol.SeenBytes)])) {
-                self.detach();
+                entry.detach(self.allocator);
                 return;
             }
             peer.phase = .watch_idle;
         },
-        .watch_idle => self.detach(),
+        .watch_idle => entry.detach(self.allocator),
         .request_header => {
             const request = Protocol.Request.decode(peer.header[0..@sizeOf(Protocol.RequestBytes)], peer.attachment) catch {
-                self.detach();
+                entry.detach(self.allocator);
                 return;
             };
             peer.length = request.length;
@@ -547,8 +590,8 @@ fn readPeer(self: *Server, peer: *Peer) !void {
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Socket.Deadline.start(turn_ms);
             const outcome: Protocol.ControlResult = switch (peer.kind) {
-                .input => self.queueInput(buffer),
-                .resize => self.resize(Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
+                .input => queueInput(entry.terminal, buffer),
+                .resize => resize(entry.terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
             };
             peer.result = outcome.encode(peer.attachment);
             peer.phase = .result;
@@ -557,7 +600,7 @@ fn readPeer(self: *Server, peer: *Peer) !void {
     }
 }
 
-fn readDrive(self: *Server, peer: *Peer) !void {
+fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.drive_read) {
         .tag => peer.header[0..4],
         .seen => peer.header[0..@sizeOf(Protocol.SeenBytes)],
@@ -569,11 +612,11 @@ fn readDrive(self: *Server, peer: *Peer) !void {
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (count == 0) {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
         else => {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
     }
@@ -588,14 +631,14 @@ fn readDrive(self: *Server, peer: *Peer) !void {
             else if (std.mem.eql(u8, buffer, &Protocol.input_tag))
                 .input_header
             else {
-                self.detach();
+                entry.detach(self.allocator);
                 return;
             };
         },
         .seen => {
             const seen: Protocol.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
             if (peer.phase != .watch_ack or !seen.matches(peer.header[0..@sizeOf(Protocol.SeenBytes)])) {
-                self.detach();
+                entry.detach(self.allocator);
                 return;
             }
             peer.phase = .watch_idle;
@@ -603,7 +646,7 @@ fn readDrive(self: *Server, peer: *Peer) !void {
         },
         .input_header => {
             const request = Protocol.Request.decode(peer.header[0..@sizeOf(Protocol.RequestBytes)], peer.attachment) catch {
-                self.detach();
+                entry.detach(self.allocator);
                 return;
             };
             peer.length = request.length;
@@ -612,7 +655,7 @@ fn readDrive(self: *Server, peer: *Peer) !void {
         },
         .input_body => {
             peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
-            peer.result = self.queueInput(buffer).encode(peer.attachment);
+            peer.result = queueInput(entry.terminal, buffer).encode(peer.attachment);
             peer.drive_receipt = true;
             peer.drive_receipt_sent = 0;
             resetDriveRead(peer);
@@ -626,17 +669,17 @@ fn resetDriveRead(peer: *Peer) void {
     peer.drive_read_until = null;
 }
 
-fn writeDriveReceipt(self: *Server, peer: *Peer) void {
+fn writeDriveReceipt(self: *Server, entry: *Session.Entry, peer: *Peer) void {
     const suffix = peer.result[peer.drive_receipt_sent..];
     const count = linux.sendto(peer.fd, suffix.ptr, suffix.len, linux.MSG.NOSIGNAL, null, 0);
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (count == 0) {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
         else => {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
     }
@@ -647,8 +690,8 @@ fn writeDriveReceipt(self: *Server, peer: *Peer) void {
     }
 }
 
-fn queueInput(self: *Server, bytes: []const u8) Protocol.ControlResult {
-    self.terminal.queueInput(bytes) catch |err| return switch (err) {
+fn queueInput(terminal: *Terminal, bytes: []const u8) Protocol.ControlResult {
+    terminal.queueInput(bytes) catch |err| return switch (err) {
         error.InputPending => .busy,
         error.ChildClosed => .closed,
         error.InputTooLarge => .failed,
@@ -656,11 +699,11 @@ fn queueInput(self: *Server, bytes: []const u8) Protocol.ControlResult {
     return .accepted;
 }
 
-fn resize(self: *Server, size: Protocol.Size) Protocol.ControlResult {
-    if (self.terminal.child_exit != null or self.terminal.write_closed) return .closed;
+fn resize(terminal: *Terminal, size: Protocol.Size) Protocol.ControlResult {
+    if (terminal.child_exit != null or terminal.write_closed) return .closed;
     const cells = Protocol.gridCellCount(size.rows, size.cols) catch return .invalid_size;
     std.debug.assert(cells != 0);
-    self.terminal.resize(size.rows, size.cols) catch |err| return switch (err) {
+    terminal.resize(size.rows, size.cols) catch |err| return switch (err) {
         error.InvalidDimensions => .invalid_size,
         error.InputPending => .busy,
         error.NotStarted => .closed,
@@ -669,25 +712,25 @@ fn resize(self: *Server, size: Protocol.Size) Protocol.ControlResult {
     return .accepted;
 }
 
-fn writePeer(self: *Server, peer: *Peer) !void {
+fn writePeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     const bytes = if (peer.phase == .snapshot) peer.frame.? else &peer.result;
     const suffix = bytes[peer.sent..];
     const count = linux.sendto(peer.fd, suffix.ptr, suffix.len, linux.MSG.NOSIGNAL, null, 0);
     switch (linux.errno(count)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (count == 0) {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
         else => {
-            self.detach();
+            entry.detach(self.allocator);
             return;
         },
     }
     peer.sent += count;
     if (peer.sent != bytes.len) return;
     if (peer.phase == .result) {
-        self.detach();
+        entry.detach(self.allocator);
         return;
     }
     self.allocator.free(peer.frame.?);
@@ -695,14 +738,6 @@ fn writePeer(self: *Server, peer: *Peer) !void {
     peer.sent = 0;
     peer.deadline = try Socket.Deadline.start(turn_ms);
     peer.phase = if (peer.watch) .watch_ack else .request_header;
-}
-
-fn detach(self: *Server) void {
-    if (self.peer) |peer| {
-        if (peer.frame) |frame| self.allocator.free(frame);
-        Socket.close(peer.fd);
-    }
-    self.peer = null;
 }
 
 test "terminal positions compact without moving or reusing identities" {
@@ -727,7 +762,9 @@ test "terminal positions compact without moving or reusing identities" {
         try std.testing.expectEqual(@as(u64, expected), @backingInt(entry.id));
     }
     const ninth = try sessions.startTerminal(allocator, work, command);
-    try std.testing.expectEqual(@as(u64, 9), @backingInt(ninth.id));
+    const ninth_id = ninth.id;
+    const ninth_terminal = ninth.terminal;
+    try std.testing.expectEqual(@as(u64, 9), @backingInt(ninth_id));
     try sessions.create(allocator, lab);
     try sessions.items.ensureTotalCapacity(allocator, max_sessions);
     const current = &sessions.items.items[sessions.find(work.slice()).?];
@@ -741,18 +778,20 @@ test "terminal positions compact without moving or reusing identities" {
         try std.testing.expect(current.find(@fromBackingInt(@intCast(id))) == null);
     }
     try std.testing.expectEqual(@as(usize, 1), current.terminals.items.len);
-    try std.testing.expectEqual(ninth.id, current.terminals.items[0].id);
-    try std.testing.expectEqual(ninth.terminal, current.find(ninth.id).?);
+    try std.testing.expectEqual(ninth_id, current.terminals.items[0].id);
+    try std.testing.expectEqual(ninth_terminal, current.find(ninth_id).?);
 
     const next = try sessions.startTerminal(allocator, work, command);
-    try std.testing.expectEqual(@as(u64, 10), @backingInt(next.id));
-    try std.testing.expectEqual(next.id, current.terminals.items[1].id);
-    try std.testing.expect(current.remove(allocator, ninth.id));
-    try std.testing.expectEqual(next.id, current.terminals.items[0].id);
-    try std.testing.expect(!current.remove(allocator, ninth.id));
-    try std.testing.expect(current.find(ninth.id) == null);
-    try next.terminal.queueInput("done\n");
-    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try next.terminal.runUntilExit(2000));
+    const next_id = next.id;
+    const next_terminal = next.terminal;
+    try std.testing.expectEqual(@as(u64, 10), @backingInt(next_id));
+    try std.testing.expectEqual(next_id, current.terminals.items[1].id);
+    try std.testing.expect(current.remove(allocator, ninth_id));
+    try std.testing.expectEqual(next_id, current.terminals.items[0].id);
+    try std.testing.expect(!current.remove(allocator, ninth_id));
+    try std.testing.expect(current.find(ninth_id) == null);
+    try next_terminal.queueInput("done\n");
+    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try next_terminal.runUntilExit(2000));
 
     const independent = try sessions.startTerminal(allocator, lab, command);
     try std.testing.expectEqual(@as(u64, 11), @backingInt(independent.id));
@@ -796,7 +835,8 @@ test "loopback reconnect observes the same child after canonical progress while 
         .cols = 32,
     });
     defer loop.deinit();
-    const terminal = loop.terminal;
+    const entry = &loop.sessions.items.items[0].terminals.items[0];
+    const terminal = entry.terminal;
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &loop.listener.endpoint.tcp.bytes);
 
     try waitForRow(&loop, "before:");
@@ -806,7 +846,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         try stepTest(&loop);
         try sendTest(invalid, &.{ 'H', 'S', 6, 1 });
         try stepTest(&loop);
-        try std.testing.expect(loop.peer == null);
+        try std.testing.expect(entry.peer == null);
     }
     const before = blk: {
         const first = try Socket.connect(loop.listener.endpoint);
@@ -815,12 +855,12 @@ test "loopback reconnect observes the same child after canonical progress while 
         const request = (Protocol.Attach{ .kind = .once, .terminal = 1 }).encode();
         try sendTest(first, request[0..2]);
         try stepTest(&loop);
-        try std.testing.expect(loop.peer == null);
+        try std.testing.expect(entry.peer == null);
         try std.testing.expectEqual(@as(usize, 2), loop.hellos[0].?.received);
         try sendTest(first, request[2..8]);
         try stepTest(&loop);
         try stepTest(&loop);
-        try std.testing.expect(loop.peer == null);
+        try std.testing.expect(entry.peer == null);
         try std.testing.expectEqual(@as(usize, 8), loop.hellos[0].?.received);
         try sendTest(first, request[8..]);
         const snap = try receiveSnapshot(&loop, first);
@@ -829,28 +869,28 @@ test "loopback reconnect observes the same child after canonical progress while 
         try stepTest(&loop);
         try sendTest(first, "wrong");
         for (0..40) |_| {
-            if (loop.peer.?.received == 5) break;
+            if (entry.peer.?.received == 5) break;
             try stepTest(&loop);
         }
-        try std.testing.expectEqual(Phase.request_body, loop.peer.?.phase);
-        try std.testing.expectEqual(@as(usize, 5), loop.peer.?.received);
+        try std.testing.expectEqual(Phase.request_body, entry.peer.?.phase);
+        try std.testing.expectEqual(@as(usize, 5), entry.peer.?.received);
         break :blk snap;
     };
     try std.testing.expect(std.mem.startsWith(u8, &before.row, "before:"));
     const pid = try parsePid(before.row[7..]);
 
     for (0..120) |_| {
-        if (loop.peer == null) break;
+        if (entry.peer == null) break;
         try stepTest(&loop);
     }
-    try std.testing.expect(loop.peer == null);
+    try std.testing.expect(entry.peer == null);
     try std.testing.expect(terminal.child_exit == null);
 
     // Deterministic local stimulus only after TCP detach. No network poll or
     // peer is needed to get the new canonical row from the same child.
     try terminal.queueInput("advance\n");
     try waitForRow(&loop, "after:");
-    try std.testing.expect(loop.peer == null);
+    try std.testing.expect(entry.peer == null);
     try std.testing.expect(terminal.child_exit == null);
 
     const second = try Socket.connect(loop.listener.endpoint);
@@ -888,6 +928,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
         .cols = 32,
     });
     defer server.deinit();
+    const entry = &server.sessions.items.items[0].terminals.items[0];
 
     var empty: [hello_capacity]linux.fd_t = undefined;
     var opened: usize = 0;
@@ -898,7 +939,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
         try stepTest(&server);
         try std.testing.expect(server.hellos[index] != null);
     }
-    try std.testing.expect(server.peer == null);
+    try std.testing.expect(entry.peer == null);
     try std.testing.expectEqual(@as(u64, 0), server.last_attachment);
 
     const overflow = try Socket.connect(server.listener.endpoint);
@@ -920,15 +961,17 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     try sendTest(watcher, request[0..2]);
     try stepTest(&server);
     try std.testing.expectEqual(@as(usize, 2), server.hellos[0].?.received);
-    try std.testing.expect(server.peer == null);
+    try std.testing.expect(entry.peer == null);
     try sendTest(watcher, request[2..]);
     const first = try receiveWatchHeader(&server, watcher);
     try std.testing.expectEqual(@as(u64, 1), first.attachment);
 
-    for (empty[1..], server.hellos[1..]) |fd, slot| {
-        try std.testing.expect(slot == null);
-        try expectClosedTest(fd);
+    for (server.hellos[1..]) |slot| {
+        try std.testing.expectEqual(@as(usize, 0), slot.?.received);
     }
+    server.hellos[1].?.deadline = .{ .ns = 0 };
+    try stepTest(&server);
+    try expectClosedTest(empty[1]);
     const contender = try Socket.connect(server.listener.endpoint);
     defer Socket.close(contender);
     try stepTest(&server);
@@ -936,7 +979,7 @@ test "empty connects cannot claim the attachment; hello slots are bounded and ex
     try stepTest(&server);
     try stepTest(&server);
     try expectClosedTest(contender);
-    try std.testing.expectEqual(first.attachment, server.peer.?.attachment);
+    try std.testing.expectEqual(first.attachment, entry.peer.?.attachment);
 }
 
 fn expectClosedTest(fd: linux.fd_t) !void {
@@ -972,7 +1015,8 @@ fn exerciseWatch(drive: bool) !void {
         .cols = 32,
     });
     defer server.deinit();
-    const terminal = server.terminal;
+    const entry = &server.sessions.items.items[0].terminals.items[0];
+    const terminal = entry.terminal;
     try waitForRow(&server, "before:0");
     const watcher = try Socket.connect(server.listener.endpoint);
     defer Socket.close(watcher);
@@ -985,8 +1029,8 @@ fn exerciseWatch(drive: bool) !void {
     if (drive) try sendDriveTest(&server, watcher, first.attachment, "advance\n") else try terminal.queueInput("advance\n");
     try waitForRow(&server, "after:2");
 
-    try std.testing.expectEqual(Phase.watch_ack, server.peer.?.phase);
-    try std.testing.expect(server.peer.?.frame == null);
+    try std.testing.expectEqual(Phase.watch_ack, entry.peer.?.phase);
+    try std.testing.expect(entry.peer.?.frame == null);
     var unexpected: [1]u8 = undefined;
     try std.testing.expectEqual(linux.E.AGAIN, linux.errno(linux.recvfrom(watcher, &unexpected, unexpected.len, 0, null, null)));
 
@@ -1035,7 +1079,7 @@ fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !TestSnapshot {
     defer allocator.free(body);
     try receiveTest(loop, fd, body);
     try Protocol.validate(header, body);
-    const view = loop.terminal.observation().semanticView(0);
+    const view = loop.sessions.items.items[0].terminals.items[0].terminal.observation().semanticView(0);
     try std.testing.expectEqual(view.cursor_row, header.cursor_row);
     try std.testing.expectEqual(view.cursor_col, header.cursor_col);
     try std.testing.expectEqual(view.cursor_visible, header.cursor_visible);
@@ -1092,7 +1136,7 @@ fn receiveTest(loop: *Server, fd: linux.fd_t, output: []u8) !void {
 
 fn waitForRow(loop: *Server, prefix: []const u8) !void {
     for (0..120) |_| {
-        const view = loop.terminal.observation().semanticView(0);
+        const view = loop.sessions.items.items[0].terminals.items[0].terminal.observation().semanticView(0);
         var match = true;
         for (prefix, 0..) |byte, index| {
             if (view.cellAt(0, @intCast(index)) != byte) {
@@ -1114,5 +1158,5 @@ fn parsePid(bytes: []const u8) !u32 {
 }
 
 fn stepTest(server: *Server) !void {
-    try std.testing.expectEqual(Turn.more, try server.step(25, null));
+    try std.testing.expect(try server.step(25, null) == .more);
 }

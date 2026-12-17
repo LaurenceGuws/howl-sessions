@@ -9,16 +9,17 @@ pid=
 alpha=
 beta=
 driver=
+watcher=
 cleanup() {
     local job
-    for job in "$driver" "$alpha" "$beta" "$pid"; do
+    for job in "$watcher" "$driver" "$alpha" "$beta" "$pid"; do
         if [[ -n $job ]]; then
             kill -TERM "$job" 2>/dev/null || :
             wait "$job" || :
         fi
     done
     rm -f -- "$fixture_dir/private/session.sock" "$fixture_dir/config.lua" "$fixture_dir/client/howl-sessions/config.lua"
-    rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/input" \
+    rm -f -- "$fixture_dir/alpha.log" "$fixture_dir/beta.log" "$fixture_dir/drive.log" "$fixture_dir/watch.log" "$fixture_dir/input" \
         "$fixture_dir/private/howl-sessions/.server.sock" "$fixture_dir/private/howl-sessions/beta.sock"
     rmdir -- "$fixture_dir/private/howl-sessions" 2>/dev/null || :
     rmdir -- "$fixture_dir/client/howl-sessions" "$fixture_dir/client" "$fixture_dir/private" "$fixture_dir"
@@ -203,3 +204,67 @@ output=$("$cli" ls beta 2>&1) || status=$?
 [[ $status == 1 && $output == *"could not connect to the selected server"* ]]
 exec {drive_input}>&-
 echo 'two selected servers, not a local scan; lifecycle and inventory: same child on reattach, shared label, VT title-only change, peer survives stop'
+
+# One private server owns both PTYs; the same program has a distinct PID
+# and canonical screen in each. Drive one and watch the other concurrently.
+status=0
+output=$("$server" --terminals 17 -- /path/that/must/not/start 2>&1) || status=$?
+[[ $status == 2 && $output == *"between 1 and 16"* ]]
+[[ ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+timeout -k 3 30 "$server" --terminals 2 -- /usr/bin/bash --noprofile --norc -c \
+    '/usr/bin/stty -echo; printf "pid=%s ready\n" "$BASHPID"; while IFS= read -r line; do case "$line" in finish) printf "pid=%s final\n" "$BASHPID"; exit 11;; *) printf "pid=%s value=%s\n" "$BASHPID" "$line";; esac; done' >"$fixture_dir/alpha.log" 2>&1 &
+alpha=$!
+wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
+[[ $("$cli" ls) == $'default\n  1\tterm1\n  2\tterm2' ]]
+exec {drive_input}<>"$fixture_dir/input"
+"$cli" attach --terminal 1 --drive <&"$drive_input" >"$fixture_dir/drive.log" 2>&1 &
+driver=$!
+"$cli" attach --terminal 2 --watch >"$fixture_dir/watch.log" 2>&1 &
+watcher=$!
+wait_for_text "$fixture_dir/drive.log" 'pid=[0-9]+ ready'
+wait_for_text "$fixture_dir/watch.log" 'pid=[0-9]+ ready'
+first=$(grep -m1 -Eo 'pid=[0-9]+' "$fixture_dir/drive.log")
+second=$(grep -m1 -Eo 'pid=[0-9]+' "$fixture_dir/watch.log")
+[[ "$first" != "$second" ]]
+printf '%s\n' first-only >&"$drive_input"
+wait_for_text "$fixture_dir/drive.log" "$first value=first-only"
+if grep -q 'first-only' "$fixture_dir/watch.log"; then exit 1; fi
+printf '%s\n' finish >&"$drive_input"
+wait "$driver"
+driver=
+wait_for_text "$fixture_dir/drive.log" "$first final"
+for ((tries=0;tries<120;tries++)); do
+    output=$("$cli" ls)
+    if [[ $output == $'default\n  2\tterm1' ]]; then break; fi
+    sleep .025
+done
+[[ $output == $'default\n  2\tterm1' ]]
+kill -0 "$watcher"
+status=0
+output=$(timeout 5 "$cli" attach --terminal 1 --input $'must-not-land\n' 2>&1) || status=$?
+[[ $status == 1 && $output == *"terminal ID not found"* ]]
+kill -TERM "$watcher"
+status=0
+wait "$watcher" || status=$?
+watcher=
+[[ $status == 143 ]]
+output=$(timeout 5 "$cli" attach --terminal 2 --input $'second-only\n')
+[[ $output == *"$second ready"* && $output == *"input queued"* ]]
+for ((tries=0;tries<120;tries++)); do
+    output=$(timeout 5 "$cli" attach)
+    if [[ $output == *"$second value=second-only"* ]]; then break; fi
+    sleep .025
+done
+[[ $output == *"$second value=second-only"* ]]
+"$cli" attach --terminal 2 --input $'finish\n' >/dev/null
+status=0
+wait "$alpha" || status=$?
+alpha=
+[[ $status == 11 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+exec {drive_input}>&-
+echo 'one server, two distinct PTYs; simultaneous drive/watch, final frame drained, ID 2 survived as term1'
+
+status=0
+timeout -k 1 5 "$server" --terminals 2 -- /usr/bin/bash --noprofile --norc -c 'exit 17' >"$fixture_dir/alpha.log" 2>&1 || status=$?
+[[ $status == 17 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
+echo 'two immediate child exits: exit status preserved and socket removed'
