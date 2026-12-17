@@ -4,6 +4,7 @@ const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
 const Terminal = @import("session_terminal");
+const Config = @import("Config.zig");
 
 const row_bytes = 32;
 const Frame = [8 + row_bytes]u8;
@@ -167,7 +168,8 @@ test "loopback reconnect observes the same child after canonical progress while 
     });
     defer terminal.deinit();
 
-    var loop = try Server.init(&terminal, .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 });
+    const config = try Config.parse("return {listen={host='127.0.0.1',port=0}}");
+    var loop = try Server.init(&terminal, config.listen);
     defer loop.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&loop.address.addr));
 

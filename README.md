@@ -29,6 +29,15 @@ new TCP connection sees the newer row and the same child PID. The test admits
 no network input and chooses no product wire format. There is no installed
 resident, external listener, standalone client, release or deployment.
 
+The endpoint config is startup-only Lua, using system Lua 5.5.1 or a compatible
+5.5 patch release. It produces a typed numeric IPv4 address and port. For example:
+
+    return { listen = { host = "127.0.0.1", port = 0 } }
+
+There is no implicit endpoint or DNS lookup. Literal non-loopback addresses are
+accepted as config data. Only the synthetic test binds a socket today. The Lua
+VM has no standard libraries or host I/O, is budgeted, and closes before bind.
+
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
 It exposes help, version, grammar discovery and shell completion now; it does

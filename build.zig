@@ -32,6 +32,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     server.root_module.addImport("session_terminal", terminal);
+    server.root_module.addCSourceFile(.{
+        .file = b.path("src/config_lua.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    server.root_module.linkSystemLibrary("lua5.5", .{ .use_pkg_config = .force });
 
     const cli = b.addExecutable(.{
         .name = "howl-session",
