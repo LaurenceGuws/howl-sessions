@@ -343,3 +343,12 @@ Use the published VT's key/mouse encoding; a mode-suppressed event is not a
 PTY write. Keep active logical holds, completed/write counts and one final
 receipt. Cancel only on an exact incarnation and plan ID, then release keys
 in reverse order. A dead terminal or timed-out write is not a replay cue.
+
+## Keep button holds in the same input plan
+
+Button edges use the plan's cell position and live VT modes. Validate at
+most one held button with a matching release, and use the held identity
+for drag reports. Cancellation releases the button at the last admitted
+position before unwinding the keyboard. Receipts distinguish cleanup writes
+from ordinary steps. A release that can no longer be represented is unknown,
+not silently reported as delivered.

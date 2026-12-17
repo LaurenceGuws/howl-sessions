@@ -74,32 +74,36 @@ available to downstream transport clients, but the CLI does not expose them.
 
 `input run` reads a JSON array on stdin, validates every step, and returns
 after admission. The single terminal-owned plan keeps running after that
-CLI exits. For example, hold Ctrl through a key and mouse move:
+CLI exits. For example, hold Ctrl across a drag:
 
     howl-session input run -s default -t 1 <<'JSON'
     [
       {"op":"key_down","key":"ctrl"},
-      {"op":"key_down","key":"c"},
-      {"op":"key_up","key":"c"},
+      {"op":"button_down","button":"left","row":2,"col":3},
+      {"op":"move","row":4,"col":6},
       {"op":"wait","ms":100},
-      {"op":"move","row":2,"col":3},
+      {"op":"button_up","button":"left"},
       {"op":"key_up","key":"ctrl"}
     ]
     JSON
 
-Positions are zero-based terminal cells. This slice supports key edges,
-pointer motion and waits; button presses, dragging and pixel-mode mouse
-coordinates are not part of it. Howl VT encodes edges according to the
-child's live modes. Legacy apps may see fewer events than the plan
-processes.
+Positions are zero-based terminal cells. `move` takes both coordinates;
+`button_down` and `button_up` can use the last position in the plan or take
+an explicit pair. Left, middle and right are supported, with one held mouse
+button per plan. A click is down/up; a drag is down/moves/up. Howl VT encodes
+edges according to the child's live modes. Unsupported pixel-mode mouse
+coordinates are refused, and legacy modes may report fewer events than
+the plan processes.
 
 `howl-session input status -s default -t 1` reports the incarnation, active
 plan, and one previous receipt as JSON. `processed` counts steps finished;
-`written` counts steps with direct bytes drained to the PTY. The held list
-describes the plan's logical keys, not app state. An in-flight chunk is
+`written` counts steps with direct bytes drained to the PTY. The held keys and button
+describe the plan's logical input, not app state. `cleanup_written` counts
+separate cleanup edges written to the PTY. An in-flight chunk is
 marked pending, not counted as written. Cancel with
 `input cancel -s default -t 1 --incarnation N --id PLAN_ID`; the server
-drains held keys and won't cancel a replacement terminal or newer plan.
+releases a held button at its last position before releasing keys. It won't
+cancel a replacement terminal or newer plan.
 A write deadline reports `unknown` and blocks new plans on that terminal;
 do not replay an uncertain action. Status and receipts are memory-only and
 expire with that terminal. The CLI smoke uses Python 3 for the PTY canary.

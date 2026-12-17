@@ -194,16 +194,25 @@ echo 'failed exec and live terminal capacity still refuse without mutating exist
 
 # A real PTY negotiates keyboard events and motion, then observes the Ctrl bit.
 timeout -k 3 20 "$server" -- /usr/bin/python3 -u -c '
-import os, tty
+import os, re, tty
 tty.setraw(0)
 os.write(1, b"\x1b[>11u\x1b[?1003h\x1b[?1006hINPUT_READY\r\n")
 seen = bytearray()
+held_move = rb"\x1b\[<48;7;5M"
+drag_order = re.compile(rb"\x1b\[<16;4;3M" + held_move +
+                        rb"\x1b\[<16;7;5m\x1b\[57442;[0-9]+:3u")
 while True:
     chunk = os.read(0, 256)
     if not chunk: break
     seen.extend(chunk)
     if b"\x1b[<51;4;3M" in seen:
         os.write(1, b"CTRL_MOUSE_REPORTED\r\n")
+        seen.clear()
+    if b"\x1b[<2;5;4M\x1b[<2;5;4m" in seen:
+        os.write(1, b"RIGHT_CLICK_REPORTED\r\n")
+        seen.clear()
+    if drag_order.search(seen):
+        os.write(1, b"DRAG_RELEASE_ORDER_VERIFIED\r\n")
         seen.clear()
 ' >"$fixture_dir/alpha.log" 2>&1 &
 alpha=$!
@@ -258,10 +267,40 @@ assert input_cmd("cancel", ("--incarnation", inc, "--id", "1"), rc=1)["code"] ==
 assert input_cmd("cancel", ("--incarnation", inc, "--id", "2"))["active"]["outcome"] == "cancelling"
 done = observe(lambda r: r["active"] is None and r["last"]["id"] == 2)
 assert done["last"]["outcome"] == "cancelled" and all(k is None for k in done["last"]["held"]), done
+click = [
+    {"op":"button_down","button":"right","row":3,"col":4},
+    {"op":"button_up","button":"right"},
+]
+assert input_cmd("run", steps=click)["active"]["id"] == 3
+done = observe(lambda r: r["active"] is None and r["last"]["id"] == 3)
+assert done["last"]["outcome"] == "completed" and done["last"]["written"] == 2, done
+assert done["last"]["held_button"] is None
+
+drag = [
+    {"op":"key_down","key":"ctrl"},
+    {"op":"button_down","button":"left","row":2,"col":3},
+    {"op":"move","row":4,"col":6},
+    {"op":"wait","ms":3000},
+    {"op":"button_up","button":"left"},
+    {"op":"key_up","key":"ctrl"},
+]
+assert input_cmd("run", steps=drag)["active"]["id"] == 4
+during = observe(lambda r: r["active"] and r["active"]["processed"] == 3)
+assert during["active"]["held"][0] == "ctrl", during
+assert during["active"]["held_button"] == "left", during
+assert during["active"]["pointer"] == {"row":4,"col":6}, during
+assert input_cmd("cancel", ("--incarnation", inc, "--id", "3"), rc=1)["code"] == "stale"
+input_cmd("cancel", ("--incarnation", inc, "--id", "4"))
+done = observe(lambda r: r["active"] is None and r["last"]["id"] == 4)
+last = done["last"]
+assert last["outcome"] == "cancelled" and last["cleanup_written"] == 2, done
+assert last["held_button"] is None and all(k is None for k in last["held"]), done
 print("separate CLI status survives submitter exit; stale cancellation refused; exact cancellation released Ctrl")
 PYTHON
 expect_view CTRL_MOUSE_REPORTED -s default -t 1 >/dev/null
+expect_view RIGHT_CLICK_REPORTED -s default -t 1 >/dev/null
+expect_view DRAG_RELEASE_ORDER_VERIFIED -s default -t 1 >/dev/null
 "$cli" stop >/dev/null
 wait "$alpha"
 alpha=
-echo 'real PTY negotiated Kitty keys and SGR motion with the held Ctrl modifier'
+echo 'real PTY verified right click and Ctrl-drag cancellation: left up before Ctrl up'

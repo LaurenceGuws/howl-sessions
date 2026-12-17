@@ -209,10 +209,15 @@ pub const InputPlan = struct {
         y,
         z,
     };
+    /// Mouse button identity, not a terminal protocol numeric code.
+    pub const Button = enum { left, middle, right };
+    /// Zero-based visible terminal cell.
+    pub const PointerCell = struct { row: u16, col: u16 };
     /// Exact step shape; irrelevant fields are rejected by the server.
     pub const Step = struct {
-        op: enum { key_down, key_up, move, wait },
+        op: enum { key_down, key_up, move, button_down, button_up, wait },
         key: ?Key = null,
+        button: ?Button = null,
         row: ?u16 = null,
         col: ?u16 = null,
         ms: ?u16 = null,
@@ -233,6 +238,9 @@ pub const InputPlan = struct {
         written: u8 = 0,
         pending: bool = false,
         held: [max_held]?Key = @splat(null),
+        held_button: ?Button = null,
+        pointer: ?PointerCell = null,
+        cleanup_written: u8 = 0,
         outcome: enum { running, cancelling, completed, cancelled, failed, unknown } = .running,
     };
     /// Readable current state and at most one retained terminal receipt.
