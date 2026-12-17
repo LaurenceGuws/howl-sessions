@@ -1,11 +1,10 @@
-//! Howl Sessions command grammar and foreground dispatch.
+//! Linux host command grammar and attachment dispatch.
 const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
-const Foreground = if (build_options.with_server) @import("session_foreground") else void;
 const Host = @import("session_linux_host");
 
-const Action = enum { attach, attach_route, attach_socket, completion, serve };
+const Action = enum { attach, attach_route, attach_socket, completion };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
 const G = cli.Grammar(Action);
 const limits: cli.Limits = .{ .tokens = 64, .bytes = 16 * 1024 };
@@ -17,21 +16,6 @@ const attach_relations: []const cli.Relation = &.{
     .{ .kind = .conflicts, .option = "drive", .other = "watch" },
     .{ .kind = .conflicts, .option = "drive", .other = "input" },
     .{ .kind = .conflicts, .option = "drive", .other = "resize" },
-};
-
-const serve_command: G.Command = .{
-    .name = "serve",
-    .description = "Run one terminal in the foreground using Lua config",
-    .action = .serve,
-    .forward = true,
-    .help_standalone = true,
-    .options = &.{.{
-        .name = "config",
-        .kind = .text,
-        .required = true,
-        .description = "Startup Lua config path",
-    }},
-    .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
 };
 
 const host_commands = [_]G.Command{ .{
@@ -97,10 +81,10 @@ const host_commands = [_]G.Command{ .{
 const root: G.Command = .{
     .name = "howl-session",
     .description = "Howl Sessions",
-    .children = if (build_options.with_server) &([_]G.Command{serve_command} ++ host_commands) else &host_commands,
+    .children = &host_commands,
 };
 
-/// Dispatches the shared grammar and foreground server.
+/// Dispatches client commands through their shared grammar.
 pub fn main(init: std.process.Init) !u8 {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -169,25 +153,6 @@ pub fn main(init: std.process.Init) !u8 {
                     return switch (err) {
                         error.InvalidPort, error.InvalidAddress, error.InvalidInputSize, error.InvalidTerminalSize, error.InvalidRouteName, error.InvalidSocketPath => 2,
                         else => 1,
-                    };
-                },
-                .serve => {
-                    if (!build_options.with_server) return 2;
-                    const config = call.option("config").?.text;
-                    return Foreground.serve(init, config, call.forwarded, writer) catch |err| {
-                        const message = switch (err) {
-                            error.AbsoluteProgramRequired => "provide an absolute program path after --",
-                            error.ExternalBindRequiresPeerAuthentication => "non-loopback listening requires peer authentication",
-                            error.InvalidSocketPath => "use an absolute Unix socket pathname",
-                            error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
-                            error.SocketPathOccupied => "socket pathname already exists; refusing to replace it",
-                            else => @errorName(err),
-                        };
-                        try reportError(init, "serve", message);
-                        return switch (err) {
-                            error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath => 2,
-                            else => 1,
-                        };
                     };
                 },
                 .completion => switch (call.argument(0).?.asEnum(Shell).?) {

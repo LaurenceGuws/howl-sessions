@@ -22,5 +22,5 @@
             .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "Terminal.zig", "Server.zig", "Config.zig", "Foreground.zig", "main.zig" },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

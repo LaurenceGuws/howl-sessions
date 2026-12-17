@@ -5,9 +5,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const modules = .{
-        b.addModule("wire", .{ .root_source_file = b.path("Wire.zig"), .target = target, .optimize = optimize }),
-        b.addModule("socket", .{ .root_source_file = b.path("Socket.zig"), .target = target, .optimize = optimize }),
-        b.addModule("client", .{ .root_source_file = b.path("Client.zig"), .target = target, .optimize = optimize }),
+        b.addModule("wire", .{ .root_source_file = b.path("src/Wire.zig"), .target = target, .optimize = optimize }),
+        b.addModule("socket", .{ .root_source_file = b.path("src/Socket.zig"), .target = target, .optimize = optimize }),
+        b.addModule("client", .{ .root_source_file = b.path("src/Client.zig"), .target = target, .optimize = optimize }),
     };
     modules[2].addImport("session_wire", modules[0]);
     modules[2].addImport("session_socket", modules[1]);

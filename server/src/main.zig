@@ -33,7 +33,15 @@ pub fn main(init: std.process.Init) !u8 {
         .invoke => |call| return Foreground.serve(init, call.option("config").?.text, call.forwarded, &out.interface) catch |err| {
             var buf: [1024]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(init.io, &buf);
-            try stderr.interface.print("howl-session-server: {s}\n", .{@errorName(err)});
+            const message = switch (err) {
+                error.AbsoluteProgramRequired => "provide an absolute program path after --",
+                error.ExternalBindRequiresPeerAuthentication => "non-loopback listening requires peer authentication",
+                error.InvalidSocketPath => "use an absolute Unix socket pathname",
+                error.SocketDirectoryNotPrivate => "the socket directory must be private and owned by this account",
+                error.SocketPathOccupied => "socket pathname already exists; refusing to replace it",
+                else => @errorName(err),
+            };
+            try stderr.interface.print("howl-session-server: {s}\n", .{message});
             try stderr.interface.flush();
             return switch (err) {
                 error.AbsoluteProgramRequired, error.ExternalBindRequiresPeerAuthentication, error.InvalidSocketPath => 2,

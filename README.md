@@ -44,9 +44,9 @@ budgets, and typed table iteration; server/Config.zig owns the Sessions schema.
 
 The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
 `zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
-It exposes help, version, grammar discovery and shell completion, plus:
+The host exposes help, version, grammar discovery and shell completion. Start the server with:
 
-    zig-out/bin/howl-session serve --config server.lua -- /usr/bin/bash
+    zig-out/bin/howl-session-server --config server.lua -- /usr/bin/bash
 
 The command prints its actual endpoint and runs a single child in the
 foreground. It exits with the child's status after draining output.
@@ -137,20 +137,20 @@ are created, attached, detached, serviced, recovered and destroyed.
 ## Source and build owners
 
 - server/ owns the PTY, canonical VT, config, attachments and foreground lifetime.
-  Its own build produces **howl-session-server**. It imports the client package's
+  Its build produces **howl-session-server**. It imports the client package's
   wire and socket modules, not the client or Linux host.
 - hosts/linux/ owns terminal input, display and the Linux CLI. Its own build
   produces an attach-only **howl-session**. Its build has no PTY, VT or Lua.
 - client/ owns the client operations, wire values and socket primitives, with
   separate exports so the server need not pull in the client implementation.
   It has no server or UI imports.
-- The checkout's top-level build still produces the combined **howl-session**
-  for development and runs the three roots' checks alongside its CLI tests.
+- The top-level build stages those same two artifacts and runs the three roots'
+  checks, repository audit, and a real host-to-server attach smoke. It does not
+  compile a combined executable.
 
-Run **zig build check test** at any root. Run **zig build install** in
-**server/** or **hosts/linux/** to build the corresponding standalone
-executable. The standalone server uses **--config FILE -- /absolute/program**;
-it does not take a **serve** subcommand. The top-level CLI still does.
+Run **zig build check test** at the checkout root or an individual build root.
+Run **zig build install** at the top level to stage both executables in
+**zig-out/bin/**, or in a package root to stage its own executable.
 
 ## First design to challenge
 
