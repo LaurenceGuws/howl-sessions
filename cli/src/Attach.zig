@@ -3,13 +3,13 @@ const std = @import("std");
 const Client = @import("session_client");
 const Drive = @import("Drive.zig");
 const Hopward = @import("hopward");
-const RouteConfig = @import("RouteConfig.zig");
+const Config = @import("Config.zig");
 const Socket = Client.Socket;
 
-/// Direct sockets and caller-owned routes have different cleanup owners.
+/// Local sockets and caller-owned remote routes have different cleanup owners.
 pub const Address = union(enum) {
-    direct: Socket.Endpoint,
-    route: struct { name: []const u8, config: []const u8, ssh_config: ?[]const u8 },
+    local: Socket.Endpoint,
+    remote: struct { name: []const u8, config: []const u8, ssh_config: ?[]const u8 },
 };
 
 /// Choose a single one-shot action, a read-only watch, or duplex drive.
@@ -20,16 +20,16 @@ pub fn attach(init: std.process.Init, address: Address, mode: Mode, out: *std.Io
     if (mode == .once and mode.once == .input and
         (mode.once.input.len == 0 or mode.once.input.len > Client.Wire.max_input_bytes)) return error.InvalidInputSize;
     switch (address) {
-        .direct => |endpoint| {
+        .local => |endpoint| {
             const deadline = try Socket.Deadline.start(3000);
             const fd = try Client.connect(endpoint, deadline);
             defer Socket.close(fd);
             return run(init, fd, deadline, mode, out);
         },
-        .route => |route| {
-            const plan = try RouteConfig.read(init.io, route.config);
+        .remote => |remote| {
+            const plan = try Config.read(init.io, remote.config);
             const deadline = try Socket.Deadline.start(3000);
-            var connection = try Hopward.Connection.open(init.io, &plan, route.name, route.ssh_config);
+            var connection = try Hopward.Connection.open(init.io, &plan, remote.name, remote.ssh_config);
             defer connection.close(init.io);
             return run(init, connection.descriptor(), deadline, mode, out);
         },

@@ -229,15 +229,15 @@ fn attachFromCli(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer
 
     const value = call.argument(0).?.text;
     const address: Attach.Address = switch (call.action) {
-        .attach => direct: {
+        .attach => local: {
             const port = call.argument(1).?.unsigned;
             if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
             const ip = std.Io.net.Ip4Address.parse(value, @intCast(port)) catch return error.InvalidAddress;
-            break :direct .{ .direct = .{ .tcp = ip } };
+            break :local .{ .local = .{ .tcp = ip } };
         },
-        .attach_socket => .{ .direct = .{ .unix = try Socket.Path.parse(value) } },
-        .attach_session => .{ .direct = .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value) } },
-        .attach_route => .{ .route = .{
+        .attach_socket => .{ .local = .{ .unix = try Socket.Path.parse(value) } },
+        .attach_session => .{ .local = .{ .unix = try Socket.localSessionPath(init.environ_map.get("XDG_RUNTIME_DIR"), value) } },
+        .attach_route => .{ .remote = .{
             .name = value,
             .config = (call.option("config") orelse return error.RouteConfigRequired).text,
             .ssh_config = if (call.option("ssh-config")) |option| option.text else null,
@@ -307,5 +307,5 @@ noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cl
 }
 
 test {
-    std.testing.refAllDecls(@import("RouteConfig.zig"));
+    std.testing.refAllDecls(@import("Config.zig"));
 }
