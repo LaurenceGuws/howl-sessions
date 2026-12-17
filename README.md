@@ -29,6 +29,11 @@ new TCP connection sees the newer row and the same child PID. The test admits
 no network input and chooses no product wire format. There is no installed
 resident, external listener, standalone client, release or deployment.
 
+The CLI follows the same pinned `cli-mod` grammar as the desktop tools.
+`zig build install` writes the local build artifact to `zig-out/bin/howl-session`.
+It exposes help, version, grammar discovery and shell completion now; it does
+not advertise server or client commands before their runtime exists.
+
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
 

@@ -4,6 +4,10 @@
     .fingerprint = 0x4f29d39baa9847e5,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .cli_mod = .{
+            .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0",
+            .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6",
+        },
         .howl_pty = .{
             .url = "https://github.com/LaurenceGuws/howl/releases/download/howl-pty-v0.1.7-dev.1/howl-pty-0.1.7-dev.tar.gz",
             .hash = "howl_pty-0.1.7-dev-FlzocEC5AQCaehKmzILSF7N7nNfM5l_sbaYa5w3Rs9lo",
