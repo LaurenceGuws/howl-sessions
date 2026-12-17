@@ -373,3 +373,12 @@ creation, rename and removal are root commands. `ls` lists sessions, or
 terminals with `-s`. `term` manages terminals inside an explicit session,
 and `input` remains separate. Named remote reads use `--server` consistently.
 Do not keep the old nested grammar as a parallel command surface.
+
+## Open named SSH Unix servers without a local relay
+
+A Brommer build finished across forward loss and its result was recovered
+without replay. Recovering the forward by hand was the friction. Use
+**ssh+unix://ALIAS/absolute/socket** to open one command-owned OpenSSH stdio
+channel through Hopward. Older notes describe the previous TCP-only wrapper,
+not the Unix form now qualified. No listener, multiplexing, control replay,
+server admission change or new wire message is needed.

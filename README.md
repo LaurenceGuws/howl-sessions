@@ -136,6 +136,8 @@ server.
         office = "unix:///run/user/1000/howl-forward/office.sock",
         -- SSH alias "brommer"; the destination is loopback on Brommer.
         lab = "ssh+tcp://brommer/127.0.0.1:4712",
+        -- A private Unix listener on the SSH host; no local forward to set up.
+        remote = "ssh+unix://brommer/run/user/1000/howl-sessions/private.sock",
         -- A direct loopback development listener on this machine.
         dev = "tcp://127.0.0.1:4712",
       },
@@ -145,25 +147,26 @@ server.
     hs ls --server office
     hs show --server office -s default -t 1
     hs show --server lab -s default -t 1
+    hs show --server remote -s default -t 1
 
 The CLI copies and validates the configured endpoints, then closes Lua.
 An unknown name is an error. There is no scan or fallback. **ls** reads
 one inventory, which may legitimately be empty. It never takes control
 of a terminal.
 
-Hopward owns the SSH stream for an ssh+tcp URI. OpenSSH uses the normal
-user trust configuration, or the explicit absolute **--ssh-config** file.
-No client listener is created. SSH -W carries TCP only; the unix URI
-opens an existing owner-private socket, including an operator-provisioned
-StreamLocal forward. A named URI does not change server listener admission.
+Hopward opens one SSH stdio stream per command for either SSH URI. Use a
+configured private Unix listener for **ssh+unix**, and an OpenSSH client that
+accepts **-W /absolute/path** (verified with 10.6p2). The path is on the SSH
+host, not the client. OpenSSH uses the usual host-key and authentication
+settings, or the explicit absolute **--ssh-config** file. No local
+forwarding socket, TCP listener, resident, retry or replay is created.
+The next command starts a fresh connection. If a control acknowledgment is
+lost, inspect the terminal before deciding whether to repeat the command.
 
-This mode opens no TCP listener. The server creates a mode-0600 socket, checks
-the peer UID, and refuses any occupied pathname. The client also checks the
-peer UID, including when the peer is OpenSSH. For cross-machine use, forward
-an owner-private local Unix socket to the remote one with OpenSSH
-(local socket to remote socket); no application TCP port is needed. Attach to
-the local socket with the same command. SSH carries the existing Sessions
-wire bytes unchanged. Loopback TCP remains an unauthenticated development
+Server admission does not change. Configured listeners accept inventory and
+one-shot terminal operations, not **stop**, session/terminal management or input
+plans. **unix://** can still connect to an operator-provisioned StreamLocal
+socket on this machine. Loopback TCP remains an unauthenticated development
 option, not a substitute for the account boundary.
 
 Historical source remains in Git; November's unpublished experiment has a

@@ -21,6 +21,12 @@ pub fn run(init: std.process.Init, address: Config.Address, ssh_config: ?[]const
             defer Socket.close(fd);
             return runConnected(init, fd, deadline, mode, out);
         },
+        .remote_unix => |remote| {
+            const deadline = try Socket.Deadline.start(3000);
+            var connection = try Hopward.Connection.openUnix(init.io, remote.alias.slice(), remote.path.slice(), ssh_config);
+            defer connection.close(init.io);
+            return runConnected(init, connection.descriptor(), deadline, mode, out);
+        },
         .remote => |remote| {
             var draft: Hopward.route_config.Draft = .{};
             const transport = try draft.add_transport(0);

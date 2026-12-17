@@ -1,7 +1,8 @@
 //! Client server selection. Lua contains endpoints, not terminal state.
 const std = @import("std");
 const Lua = @import("lua_mod");
-const Hopward = @import("hopward").route_config;
+const Hopward = @import("hopward");
+const Route = Hopward.route_config;
 const Socket = @import("session_client").Socket;
 
 const source_limit = 64 * 1024;
@@ -10,7 +11,8 @@ const max_servers = 32;
 /// Typed local and SSH endpoints; no values borrow the Lua stack.
 pub const Address = union(enum) {
     local: Socket.Endpoint,
-    remote: struct { alias: Hopward.Name, host: Hopward.Host, port: u16 },
+    remote: struct { alias: Route.Name, host: Route.Host, port: u16 },
+    remote_unix: struct { alias: Route.Name, path: Socket.Path },
 };
 
 /// No name selects the default private Unix socket. A name must exist in Lua.
@@ -87,12 +89,22 @@ fn endpoint(uri: []const u8) !Address {
         if (ip.bytes[0] != 127) return error.InvalidServerUri;
         return .{ .local = .{ .tcp = ip } };
     }
+    if (std.mem.startsWith(u8, uri, "ssh+unix://")) {
+        const body = uri["ssh+unix://".len..];
+        const slash = std.mem.indexOfScalar(u8, body, '/') orelse return error.InvalidServerUri;
+        const alias = body[0..slash];
+        const path = body[slash..];
+        if (!Route.ssh_alias_valid(alias) or !Hopward.Connection.unixPathValid(path)) return error.InvalidServerUri;
+        var address: Address = .{ .remote_unix = .{ .alias = .{}, .path = try Socket.Path.parse(path) } };
+        try address.remote_unix.alias.set(alias);
+        return address;
+    }
     if (std.mem.startsWith(u8, uri, "ssh+tcp://")) {
         const body = uri["ssh+tcp://".len..];
         const slash = std.mem.indexOfScalar(u8, body, '/') orelse return error.InvalidServerUri;
         const alias = body[0..slash];
         const target = try splitHostPort(body[slash + 1 ..]);
-        if (!Hopward.ssh_alias_valid(alias) or !Hopward.host_valid(target.host)) return error.InvalidServerUri;
+        if (!Route.ssh_alias_valid(alias) or !Route.host_valid(target.host)) return error.InvalidServerUri;
         var address: Address = .{ .remote = .{ .alias = .{}, .host = .{}, .port = target.port } };
         try address.remote.alias.set(alias);
         try address.remote.host.set(target.host);
@@ -120,7 +132,13 @@ test "server URI selection owns its data and distinguishes a missing name" {
     try std.testing.expect((try parse("return {servers={}}", "absent")) == null);
     try std.testing.expectError(error.InvalidServerConfig, parse("return {routes={}}", "lab"));
     try std.testing.expectError(error.ScriptRejected, parse("return os.getenv('HOME')", "lab"));
-    try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+unix://brommer/run/owner/socket"));
+    const remote = (try parse("return {servers={lab='ssh+unix://fixture/run/owner/socket'}}", "lab")).?;
+    try std.testing.expectEqualStrings("fixture", remote.remote_unix.alias.slice());
+    try std.testing.expectEqualStrings("/run/owner/socket", remote.remote_unix.path.slice());
+    try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+unix://fixture"));
+    try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+unix://-F/run/owner/socket"));
+    try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+unix://fixture/run/../socket"));
+    try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+unix://fixture/run/socket:123"));
     try std.testing.expectError(error.InvalidServerUri, endpoint("tcp://192.0.2.1:4712"));
     try std.testing.expectError(error.InvalidServerUri, endpoint("ssh+tcp://-oProxy/127.0.0.1:4712"));
 }
