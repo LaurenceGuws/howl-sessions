@@ -156,6 +156,7 @@ pub fn main(init: std.process.Init) !u8 {
                             error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
                             error.ControlFailed => "server could not apply the request",
                             error.TtyNotForeground => "drive requires the foreground terminal",
+                            error.TtySizeReadFailed => "could not read the local terminal size",
                             error.TtyModeFailed => "could not set or restore local terminal mode",
                             error.DriveInterrupted => "drive interrupted; the remote terminal stays open",
                             error.DisplayStalled => "display stopped draining the final view",

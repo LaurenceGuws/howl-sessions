@@ -199,12 +199,13 @@ pub const HeaderBytes = [33]u8;
 pub const max_input_bytes = 4096;
 /// Identifies an input request on an attachment.
 pub const input_tag = [4]u8{ 'H', 'S', version, 3 };
-const resize_tag = [4]u8{ 'H', 'S', version, 5 };
+/// Identifies a resize request on an attachment.
+pub const resize_tag = [4]u8{ 'H', 'S', version, 5 };
 /// Identifies a control receipt on an attachment.
 pub const result_tag = [4]u8{ 'H', 'S', version, 4 };
 /// Control header: tag, attachment ID, payload length.
 pub const RequestBytes = [14]u8;
-/// Input result: tag, attachment ID, outcome code.
+/// Control result: tag, attachment ID, outcome code.
 pub const ResultBytes = [13]u8;
 
 /// One complete request, always fenced to its sending attachment.

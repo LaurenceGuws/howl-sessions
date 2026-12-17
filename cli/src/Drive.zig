@@ -8,7 +8,7 @@ const Protocol = Client.Protocol;
 const Drive = @This();
 const turn_ms = 3000;
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
-const Send = enum { idle, input, seen };
+const Send = enum { idle, control, seen };
 
 const Tty = struct {
     saved: linux.termios,
@@ -27,7 +27,7 @@ const Tty = struct {
             return error.TtyNotForeground;
 
         var mask = linux.sigemptyset();
-        for ([_]linux.SIG{ .INT, .TERM, .HUP, .QUIT, .PIPE, .TSTP, .TTOU, .TTIN }) |signal| linux.sigaddset(&mask, signal);
+        for ([_]linux.SIG{ .INT, .TERM, .HUP, .QUIT, .PIPE, .TSTP, .TTOU, .TTIN, .WINCH }) |signal| linux.sigaddset(&mask, signal);
         var previous_mask: linux.sigset_t = undefined;
         if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &previous_mask)) != .SUCCESS)
             return error.TtySignalFailed;
@@ -65,6 +65,19 @@ const Tty = struct {
         defer restoreMask(&self.previous_mask);
         defer Socket.close(self.signal_fd);
         try set(fd, &self.saved);
+    }
+
+    fn size(fd: linux.fd_t) !?Protocol.Size {
+        var geometry: std.posix.winsize = undefined;
+        while (true) switch (linux.errno(linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&geometry)))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.TtySizeReadFailed,
+        };
+        if (geometry.row == 0 or geometry.col == 0) return null;
+        const cols = @min(geometry.col, Protocol.max_axis);
+        const rows = @min(geometry.row, Protocol.max_axis, @as(u16, Protocol.max_cells) / @as(u16, cols));
+        return .{ .rows = rows, .cols = cols };
     }
 
     fn set(fd: linux.fd_t, attributes: *const linux.termios) !void {
@@ -134,9 +147,11 @@ snapshot_header: Protocol.Header = undefined,
 body: ?[]u8 = null,
 received: usize = 0,
 read_until: ?Socket.Deadline = null,
-input: [@sizeOf(Protocol.RequestBytes) + Protocol.max_input_bytes]u8 = undefined,
-input_len: usize = 0,
-input_until: ?Socket.Deadline = null,
+desired_size: ?Protocol.Size = null,
+remote_size: ?Protocol.Size = null,
+control: [@sizeOf(Protocol.RequestBytes) + Protocol.max_input_bytes]u8 = undefined,
+control_len: usize = 0,
+control_until: ?Socket.Deadline = null,
 seen: Protocol.SeenBytes = undefined,
 seen_pending: bool = false,
 sending: Send = .idle,
@@ -175,14 +190,25 @@ pub fn run(init: std.process.Init, fd: linux.fd_t, terminal: ?u64, deadline: Soc
 }
 
 fn pump(self: *Drive, fd: linux.fd_t) !void {
-    while ((self.socket_open or self.output != null) and !(self.detaching and self.input_until == null))
+    if (self.tty != null) self.desired_size = try Tty.size(fd);
+    while ((self.socket_open or self.output != null) and !(self.detaching and self.control_until == null))
         try self.step(fd);
-    if (self.input_until != null) return error.ControlOutcomeUnknown;
+    if (self.control_until != null) return error.ControlOutcomeUnknown;
 }
 
 fn step(self: *Drive, input_fd: linux.fd_t) !void {
+    if (self.socket_open and !self.detaching and self.attachment != null and self.control_until == null) {
+        if (self.desired_size) |size| {
+            const previous = self.remote_size.?;
+            if (previous.rows != size.rows or previous.cols != size.cols) {
+                self.control[@sizeOf(Protocol.RequestBytes)..][0..@sizeOf(Protocol.Size.Bytes)].* = size.encode();
+                try self.queueControl(.resize, @sizeOf(Protocol.Size.Bytes));
+                self.remote_size = size;
+            }
+        }
+    }
     var timeout: i32 = -1;
-    for ([_]?Socket.Deadline{ self.read_until, self.input_until, self.drain_until }, 0..) |limit, index| {
+    for ([_]?Socket.Deadline{ self.read_until, self.control_until, self.drain_until }, 0..) |limit, index| {
         if (limit) |deadline| {
             const remaining = try deadline.remaining();
             if (remaining == 0) return switch (index) {
@@ -196,12 +222,12 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
     if (self.sending == .idle) {
         if (self.seen_pending)
             self.sending = .seen
-        else if (self.input_len != 0)
-            self.sending = .input;
+        else if (self.control_len != 0)
+            self.sending = .control;
     }
     var fds = [_]linux.pollfd{
         .{ .fd = if (self.socket_open) self.socket else -1, .events = linux.POLL.IN | (if (self.sending != .idle) @as(i16, linux.POLL.OUT) else 0) },
-        .{ .fd = if (self.stdin_open and !self.detaching and self.socket_open and self.attachment != null and self.input_until == null) input_fd else -1, .events = linux.POLL.IN },
+        .{ .fd = if (self.stdin_open and !self.detaching and self.socket_open and self.attachment != null and self.control_until == null) input_fd else -1, .events = linux.POLL.IN },
         .{ .fd = if (self.output != null) self.display else -1, .events = linux.POLL.OUT },
         .{ .fd = if (self.tty) |tty| tty.signal_fd else -1, .events = linux.POLL.IN },
     };
@@ -210,18 +236,22 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
         .INTR => return,
         else => return error.PollFailed,
     }
+    var resized = false;
     if (fds[3].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
         var info: linux.signalfd_siginfo = undefined;
         const bytes = std.mem.asBytes(&info);
         const count = linux.read(fds[3].fd, bytes.ptr, bytes.len);
         if (count != bytes.len) return error.TtySignalFailed;
-        return if (self.input_until != null) error.ControlOutcomeUnknown else error.DriveInterrupted;
+        if (info.signo != @backingInt(linux.SIG.WINCH))
+            return if (self.control_until != null) error.ControlOutcomeUnknown else error.DriveInterrupted;
+        self.desired_size = try Tty.size(input_fd);
+        resized = true;
     }
     if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readSocket();
     if (fds[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0)
-        return if (self.input_until != null) error.ControlOutcomeUnknown else error.PeerClosed;
+        return if (self.control_until != null) error.ControlOutcomeUnknown else error.PeerClosed;
     if (self.socket_open and fds[0].revents & linux.POLL.OUT != 0) try self.writeSocket();
-    if (fds[1].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readInput(input_fd);
+    if (!resized and fds[1].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readInput(input_fd);
     if (fds[1].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.StdinFailed;
     if (fds[2].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) return error.DisplayClosed;
     if (fds[2].revents & linux.POLL.OUT != 0) try self.writeDisplay();
@@ -230,7 +260,7 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
 fn readInput(self: *Drive, fd: linux.fd_t) !void {
     if (!self.socket_open) return;
     const header_len = @sizeOf(Protocol.RequestBytes);
-    const data = self.input[header_len..];
+    const data = self.control[header_len..];
     var raw: [Protocol.max_input_bytes - 1]u8 = undefined;
     const target = if (self.tty != null) &raw else data;
     const read = linux.read(fd, target.ptr, target.len);
@@ -249,10 +279,15 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
         break :filtered filtered.len;
     } else read;
     if (length == 0) return;
-    const header: Protocol.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(length) };
-    self.input[0..header_len].* = header.encode();
-    self.input_len = header_len + length;
-    self.input_until = try Socket.Deadline.start(turn_ms);
+    try self.queueControl(.input, length);
+}
+
+fn queueControl(self: *Drive, kind: Protocol.Request.Kind, length: usize) !void {
+    const header_len = @sizeOf(Protocol.RequestBytes);
+    const header: Protocol.Request = .{ .kind = kind, .attachment = self.attachment.?, .length = @intCast(length) };
+    self.control[0..header_len].* = header.encode();
+    self.control_len = header_len + length;
+    self.control_until = try Socket.Deadline.start(turn_ms);
 }
 
 fn readSocket(self: *Drive) !void {
@@ -267,7 +302,7 @@ fn readSocket(self: *Drive) !void {
     switch (linux.errno(read)) {
         .AGAIN, .INTR => return,
         .SUCCESS => {},
-        else => return if (self.input_until != null) error.ControlOutcomeUnknown else error.ReceiveFailed,
+        else => return if (self.control_until != null) error.ControlOutcomeUnknown else error.ReceiveFailed,
     }
     if (read == 0) {
         if (self.receive != .tag or self.received != 0 or self.attachment == null) return error.PeerClosed;
@@ -284,7 +319,7 @@ fn readSocket(self: *Drive) !void {
             if (self.attachment == null and std.mem.eql(u8, target, &Protocol.terminal_missing)) return error.TerminalMissing;
             self.receive = if (std.mem.eql(u8, target, &Protocol.snapshot_tag))
                 .snapshot_header
-            else if (std.mem.eql(u8, target, &Protocol.result_tag) and self.input_until != null)
+            else if (std.mem.eql(u8, target, &Protocol.result_tag) and self.control_until != null)
                 .result
             else
                 return error.InvalidDriveFrame;
@@ -305,6 +340,8 @@ fn readSocket(self: *Drive) !void {
             try self.render(body);
             self.allocator.free(body);
             self.body = null;
+            if (self.attachment == null)
+                self.remote_size = .{ .rows = self.snapshot_header.rows, .cols = self.snapshot_header.cols };
             self.attachment = self.snapshot_header.attachment;
             self.revision = self.snapshot_header.revision;
             self.nextFrame();
@@ -315,9 +352,10 @@ fn readSocket(self: *Drive) !void {
                 .accepted => {},
                 .busy => return error.TerminalBusy,
                 .closed => return error.ChildClosed,
+                .invalid_size => return error.InvalidTerminalSize,
                 else => return error.ControlFailed,
             }
-            self.input_until = null;
+            self.control_until = null;
             self.nextFrame();
         },
     }
@@ -359,7 +397,7 @@ fn writeDisplay(self: *Drive) !void {
 fn writeSocket(self: *Drive) !void {
     const bytes: []const u8 = switch (self.sending) {
         .idle => return,
-        .input => self.input[0..self.input_len],
+        .control => self.control[0..self.control_len],
         .seen => &self.seen,
     };
     const tail = bytes[self.sent..];
@@ -367,12 +405,12 @@ fn writeSocket(self: *Drive) !void {
     switch (linux.errno(written)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (written == 0) return error.PeerClosed,
-        else => return if (self.input_until != null) error.ControlOutcomeUnknown else error.SendFailed,
+        else => return if (self.control_until != null) error.ControlOutcomeUnknown else error.SendFailed,
     }
     self.sent += written;
     if (self.sent != bytes.len) return;
     switch (self.sending) {
-        .input => self.input_len = 0,
+        .control => self.control_len = 0,
         .seen => self.seen_pending = false,
         .idle => {},
     }

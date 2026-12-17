@@ -16,7 +16,7 @@ const Hello = struct {
     received: usize = 0,
     reply: ?[]u8 = null,
 };
-const DriveRead = enum { tag, seen, input_header, input_body };
+const DriveRead = enum { tag, seen, control_header, control_body };
 const Phase = enum { snapshot, request_header, request_body, result, watch_ack, watch_idle };
 
 const Peer = struct {
@@ -686,11 +686,7 @@ fn readPeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             // One admission point, only after the entire fenced frame is
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Socket.Deadline.start(turn_ms);
-            const outcome: Protocol.ControlResult = switch (peer.kind) {
-                .input => queueInput(entry.terminal, buffer),
-                .resize => resize(entry.terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
-            };
-            peer.result = outcome.encode(peer.attachment);
+            peer.result = applyControl(entry.terminal, peer.kind, buffer).encode(peer.attachment);
             peer.phase = .result;
         },
         .snapshot, .result => {},
@@ -701,8 +697,8 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.drive_read) {
         .tag => peer.header[0..4],
         .seen => peer.header[0..@sizeOf(Protocol.SeenBytes)],
-        .input_header => peer.header[0..@sizeOf(Protocol.RequestBytes)],
-        .input_body => peer.body[0..peer.length],
+        .control_header => peer.header[0..@sizeOf(Protocol.RequestBytes)],
+        .control_body => peer.body[0..peer.length],
     };
     const suffix = buffer[peer.received..];
     const count = linux.recvfrom(peer.fd, suffix.ptr, suffix.len, 0, null, null);
@@ -725,8 +721,8 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
         .tag => {
             peer.drive_read = if (std.mem.eql(u8, buffer, &Protocol.seen_tag))
                 .seen
-            else if (std.mem.eql(u8, buffer, &Protocol.input_tag))
-                .input_header
+            else if (std.mem.eql(u8, buffer, &Protocol.input_tag) or std.mem.eql(u8, buffer, &Protocol.resize_tag))
+                .control_header
             else {
                 entry.detach(self.allocator);
                 return;
@@ -741,18 +737,19 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             peer.phase = .watch_idle;
             resetDriveRead(peer);
         },
-        .input_header => {
+        .control_header => {
             const request = Protocol.Request.decode(peer.header[0..@sizeOf(Protocol.RequestBytes)], peer.attachment) catch {
                 entry.detach(self.allocator);
                 return;
             };
             peer.length = request.length;
+            peer.kind = request.kind;
             peer.received = 0;
-            peer.drive_read = .input_body;
+            peer.drive_read = .control_body;
         },
-        .input_body => {
+        .control_body => {
             peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
-            peer.result = queueInput(entry.terminal, buffer).encode(peer.attachment);
+            peer.result = applyControl(entry.terminal, peer.kind, buffer).encode(peer.attachment);
             peer.drive_receipt = true;
             peer.drive_receipt_sent = 0;
             resetDriveRead(peer);
@@ -785,6 +782,13 @@ fn writeDriveReceipt(self: *Server, entry: *Session.Entry, peer: *Peer) void {
         peer.drive_receipt = false;
         peer.drive_receipt_until = null;
     }
+}
+
+fn applyControl(terminal: *Terminal, kind: Protocol.Request.Kind, buffer: []const u8) Protocol.ControlResult {
+    return switch (kind) {
+        .input => queueInput(terminal, buffer),
+        .resize => resize(terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
+    };
 }
 
 fn queueInput(terminal: *Terminal, bytes: []const u8) Protocol.ControlResult {

@@ -439,7 +439,7 @@ echo 'terminal CRUD: scoped reads and writes, rename/clear visible, isolated rem
 
 # Use a real, disposable controlling PTY rather than touching Home's desktop.
 timeout -k 3 30 "$server" -- /usr/bin/bash --noprofile --norc -c \
-    '/usr/bin/stty raw -echo; printf "tty-ready\r\n"; while IFS= read -r -N 1 key; do case "$key" in X) exit 23;; *) printf "byte:%s\r\n" "$key";; esac; done' >"$fixture_dir/alpha.log" 2>&1 &
+    '/usr/bin/stty raw -echo; printf "tty-ready\r\n"; while IFS= read -r -N 1 key; do case "$key" in X) exit 23;; S) printf "kernel:%s\r\n" "$(/usr/bin/stty size)";; *) printf "byte:%s\r\n" "$key";; esac; done' >"$fixture_dir/alpha.log" 2>&1 &
 alpha=$!
 wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 python3 - "$cli" <<'PYTHON'
@@ -457,6 +457,7 @@ def exercise(action, extra=(), expected=0):
     waited = False
     try:
         original = termios.tcgetattr(fd)
+        termios.tcsetwinsize(fd, (27, 90))
         os.write(write_gate, b"x")
         deadline = time.monotonic() + 5
         output = bytearray()
@@ -467,12 +468,24 @@ def exercise(action, extra=(), expected=0):
                 ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
                 assert ready, (needle, bytes(output))
                 output.extend(os.read(fd, 65536))
-            output.clear()
+            del output[:output.index(needle) + len(needle)]
 
         if action != "reject":
             expect(b"tty-ready")
             assert not termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)
             if action == "detach":
+                expect(b"size 27x90")
+                os.write(fd, b"S")
+                expect(b"kernel:27 90")
+                for cols in range(91, 105):
+                    termios.tcsetwinsize(fd, (28, cols))
+                expect(b"size 28x104")
+                os.write(fd, b"S")
+                expect(b"kernel:28 104")
+                termios.tcsetwinsize(fd, (70, 160))
+                expect(b"size 25x160")
+                os.write(fd, b"S")
+                expect(b"kernel:25 160")
                 os.write(fd, b"A")
                 expect(b"byte:A")
                 os.write(fd, b"\x1d")
@@ -506,4 +519,4 @@ status=0
 wait "$alpha" || status=$?
 alpha=
 [[ $status == 23 && ! -e "$XDG_RUNTIME_DIR/howl-sessions/.server.sock" ]]
-echo 'controlling PTY: byte without Enter, safe detach, restore after signal/refusal/child exit'
+echo 'controlling PTY: immediate input, resize grid and child size agree, safe detach and restoration'

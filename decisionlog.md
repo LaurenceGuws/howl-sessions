@@ -308,3 +308,12 @@ Only the Sessions CLI touches the foreground local TTY. Forward immediate
 input, reserve Ctrl+] then d for detach, and restore terminal state on normal
 return and handled signals. Keep piped input byte-for-byte and the existing
 plain snapshot display. No GUI, wire change, or upward dependency into Howl.
+
+## Resize the terminal during a foreground drive
+
+Use the existing attachment-fenced resize request on the duplex stream.
+Measure initial geometry and then sample on SIGWINCH, retaining only the
+latest valid size while a control receipt is pending. Use the existing grid
+budget and send no geometry for pipes or zero-size observations. One-shot
+resize and duplex resize share the same PTY/VT transaction. No change to
+the snapshot format or the display implementation.

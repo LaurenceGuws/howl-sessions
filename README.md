@@ -102,8 +102,12 @@ local echo and line editing disabled. Press **Ctrl+]**, then **d** to detach;
 press **Ctrl+]** twice to send a literal Ctrl+]. The client restores local
 terminal settings on detach, disconnect, and handled termination signals
 (not SIGKILL). Piped input stays byte-for-byte; its EOF stops forwarding,
-not the child. Disconnect never replays input. Live resize and terminal-style
-rendering are not part of this cut. The Linux PTY smoke uses Python 3.
+not the child. Disconnect never replays input. A foreground drive sends its
+initial size and the latest `SIGWINCH` size through the same acknowledged
+control lane. A larger TTY keeps as many columns and then as many rows as
+fit within the 512-per-axis and 4,096-cell bounds; zero-size observations
+send nothing. Redirected stdin does not resize. Terminal-style rendering
+is not part of this cut. The Linux PTY smoke uses Python 3.
 
 ## Select a server
 
