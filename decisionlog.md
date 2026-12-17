@@ -241,3 +241,13 @@ when an index grows. The existing foreground wire loop borrows the one
 bootstrap terminal from that model; it does not advertise multi-terminal
 service or restart persistence. Keep client endpoint config independent of
 session and terminal selection.
+
+## Terminal identity is independent of tab position
+
+Terminals receive increasing numeric IDs from their server. Each session
+keeps an ordered membership list; removing an entry preserves the order
+and IDs of its peers. Tab numbers are derived from positions, not unique
+names or control targets. The previous mandatory terminal name is retired.
+When inventory is exposed, a shared optional caption override belongs to
+the server; the program title remains owned by VT. No caption or inventory
+protocol is introduced with this identity change.

@@ -157,14 +157,17 @@ are created, attached, detached, serviced, recovered and destroyed.
 
 An attachment client selects a server endpoint. The server owns sessions;
 each session owns its terminal instances, and each terminal owns a PTY child
-and canonical VT. Session names are scoped to a server. Terminal names are
-scoped to their session, so two sessions can both have a terminal named
-main. Disconnect releases an attachment, not the terminal.
+and canonical VT. Session names are scoped to a server. Terminals have
+numeric IDs unique within the server run, not required names. A session
+keeps terminal order, so tab positions can compact after a removal without
+changing any surviving ID. Disconnect releases an attachment, not the
+terminal.
 
 The foreground entrypoint currently bootstraps **one session with one
 terminal** and keeps the existing wire path attached to that terminal.
-With --name work that means work/main internally. A configured listener
-bootstraps default/main. The named-socket CLI below is still the development
+With --name work that means the work session with one terminal (ID 1).
+A configured listener bootstraps the default session. The named-socket CLI
+below is still the development
 entrypoint, not a wire-level session directory. Server-wide inventory,
 multi-terminal polling, and selecting a session and terminal over the
 wire are later steps. This does not add new client config keys.

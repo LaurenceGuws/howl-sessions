@@ -47,13 +47,14 @@ comptime {
 
 const max_sessions = 16;
 const max_terminals_per_session = 16;
+const TerminalId = enum(u64) { _ };
 
 const Session = struct {
     name: Socket.SessionName,
     terminals: std.ArrayList(Entry) = .empty,
 
     const Entry = struct {
-        name: Socket.SessionName,
+        id: TerminalId,
         terminal: *Terminal,
 
         fn deinit(self: Entry, allocator: std.mem.Allocator) void {
@@ -62,29 +63,17 @@ const Session = struct {
         }
     };
 
-    fn find(self: *const Session, name: []const u8) ?*Terminal {
-        for (self.terminals.items) |*entry| {
-            if (std.mem.eql(u8, entry.name.slice(), name)) return entry.terminal;
+    fn find(self: *const Session, id: TerminalId) ?*Terminal {
+        for (self.terminals.items) |entry| {
+            if (entry.id == id) return entry.terminal;
         }
         return null;
     }
 
-    fn start(self: *Session, allocator: std.mem.Allocator, name: Socket.SessionName, options: Terminal.StartOptions) !*Terminal {
-        if (self.find(name.slice()) != null) return error.TerminalNameOccupied;
-        if (self.terminals.items.len == max_terminals_per_session) return error.TerminalLimit;
-        try self.terminals.ensureUnusedCapacity(allocator, 1);
-        // PTY and VT storage must not move when the session index grows.
-        const terminal = try allocator.create(Terminal);
-        errdefer allocator.destroy(terminal);
-        try terminal.start(allocator, options);
-        self.terminals.appendAssumeCapacity(.{ .name = name, .terminal = terminal });
-        return terminal;
-    }
-
-    fn remove(self: *Session, allocator: std.mem.Allocator, name: []const u8) bool {
-        for (self.terminals.items, 0..) |*entry, index| {
-            if (!std.mem.eql(u8, entry.name.slice(), name)) continue;
-            self.terminals.swapRemove(index).deinit(allocator);
+    fn remove(self: *Session, allocator: std.mem.Allocator, id: TerminalId) bool {
+        for (self.terminals.items, 0..) |entry, index| {
+            if (entry.id != id) continue;
+            self.terminals.orderedRemove(index).deinit(allocator);
             return true;
         }
         return false;
@@ -98,6 +87,7 @@ const Session = struct {
 
 const Sessions = struct {
     items: std.ArrayList(Session) = .empty,
+    last_terminal_id: u64 = 0,
 
     fn find(self: *const Sessions, name: []const u8) ?usize {
         for (self.items.items, 0..) |*session, index| {
@@ -106,11 +96,26 @@ const Sessions = struct {
         return null;
     }
 
-    fn create(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName) !*Session {
+    fn create(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName) !void {
         if (self.find(name.slice()) != null) return error.SessionNameOccupied;
         if (self.items.items.len == max_sessions) return error.SessionLimit;
         try self.items.append(allocator, .{ .name = name });
-        return &self.items.items[self.items.items.len - 1];
+    }
+
+    fn startTerminal(self: *Sessions, allocator: std.mem.Allocator, name: Socket.SessionName, options: Terminal.StartOptions) !Session.Entry {
+        const index = self.find(name.slice()) orelse return error.SessionMissing;
+        const session = &self.items.items[index];
+        if (session.terminals.items.len == max_terminals_per_session) return error.TerminalLimit;
+        const next = std.math.add(u64, self.last_terminal_id, 1) catch return error.TerminalIdExhausted;
+        try session.terminals.ensureUnusedCapacity(allocator, 1);
+        // PTY and VT storage must not move when the session index grows.
+        const terminal = try allocator.create(Terminal);
+        errdefer allocator.destroy(terminal);
+        try terminal.start(allocator, options);
+        const entry: Session.Entry = .{ .id = @fromBackingInt(@intCast(next)), .terminal = terminal };
+        session.terminals.appendAssumeCapacity(entry);
+        self.last_terminal_id = next;
+        return entry;
     }
 
     fn remove(self: *Sessions, allocator: std.mem.Allocator, name: []const u8) bool {
@@ -152,8 +157,8 @@ pub fn openListener(address: Socket.Endpoint) !Socket.Listener {
 pub fn ownListener(allocator: std.mem.Allocator, listener: Socket.Listener, session_name: Socket.SessionName, options: Terminal.StartOptions) !Server {
     var sessions: Sessions = .{};
     errdefer sessions.deinit(allocator);
-    const session = try sessions.create(allocator, session_name);
-    const terminal = try session.start(allocator, try Socket.SessionName.parse("main"), options);
+    try sessions.create(allocator, session_name);
+    const terminal = (try sessions.startTerminal(allocator, session_name, options)).terminal;
     const wake = try Terminal.ChildWake.open(terminal);
     return .{ .allocator = allocator, .sessions = sessions, .terminal = terminal, .wake = wake, .listener = listener };
 }
@@ -630,14 +635,12 @@ fn detach(self: *Server) void {
     self.peer = null;
 }
 
-test "sessions own separate terminal names and release only the selected children" {
+test "terminal positions compact without moving or reusing identities" {
     const allocator = std.testing.allocator;
     var sessions: Sessions = .{};
     defer sessions.deinit(allocator);
     const work = try Socket.SessionName.parse("work");
     const lab = try Socket.SessionName.parse("lab");
-    const main = try Socket.SessionName.parse("main");
-    const extra = try Socket.SessionName.parse("extra");
     const command: Terminal.StartOptions = .{
         .executable = "/usr/bin/bash",
         .arguments = &.{ "--noprofile", "--norc", "-c", "IFS= read -r line; [[ $line == done ]] || exit 90; exit 7" },
@@ -646,30 +649,52 @@ test "sessions own separate terminal names and release only the selected childre
         .rows = 3,
         .cols = 32,
     };
-    const first = try sessions.create(allocator, work);
-    const stop_me = try first.start(allocator, main, command);
-    const sibling = try first.start(allocator, extra, command);
-    try std.testing.expectError(error.TerminalNameOccupied, first.start(allocator, main, command));
-    const second = try sessions.create(allocator, lab);
-    const independent = try second.start(allocator, main, command);
-    try std.testing.expectError(error.SessionNameOccupied, sessions.create(allocator, work));
-    try std.testing.expect(stop_me != independent and sibling != independent);
 
-    // Growth can move index records but never moves a live PTY or VT.
+    try sessions.create(allocator, work);
+    try std.testing.expectError(error.SessionNameOccupied, sessions.create(allocator, work));
+    for (1..9) |expected| {
+        const entry = try sessions.startTerminal(allocator, work, command);
+        try std.testing.expectEqual(@as(u64, expected), @backingInt(entry.id));
+    }
+    const ninth = try sessions.startTerminal(allocator, work, command);
+    try std.testing.expectEqual(@as(u64, 9), @backingInt(ninth.id));
+    try sessions.create(allocator, lab);
     try sessions.items.ensureTotalCapacity(allocator, max_sessions);
     const current = &sessions.items.items[sessions.find(work.slice()).?];
-    try current.terminals.ensureTotalCapacity(allocator, max_terminals_per_session);
-    try std.testing.expectEqual(sibling, current.find(extra.slice()).?);
-    try std.testing.expect(current.remove(allocator, main.slice()));
-    try std.testing.expect(current.find(main.slice()) == null);
-    try sibling.queueInput("done\n");
-    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try sibling.runUntilExit(2000));
 
+    // Removing from the middle preserves all later positions relative to
+    // each other. Removing everything else makes ID 9 the first tab.
+    try std.testing.expect(current.remove(allocator, @fromBackingInt(@intCast(4))));
+    try std.testing.expectEqual(@as(u64, 5), @backingInt(current.terminals.items[3].id));
+    for (1..9) |id| {
+        if (id != 4) try std.testing.expect(current.remove(allocator, @fromBackingInt(@intCast(id))));
+        try std.testing.expect(current.find(@fromBackingInt(@intCast(id))) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), current.terminals.items.len);
+    try std.testing.expectEqual(ninth.id, current.terminals.items[0].id);
+    try std.testing.expectEqual(ninth.terminal, current.find(ninth.id).?);
+
+    const next = try sessions.startTerminal(allocator, work, command);
+    try std.testing.expectEqual(@as(u64, 10), @backingInt(next.id));
+    try std.testing.expectEqual(next.id, current.terminals.items[1].id);
+    try std.testing.expect(current.remove(allocator, ninth.id));
+    try std.testing.expectEqual(next.id, current.terminals.items[0].id);
+    try std.testing.expect(!current.remove(allocator, ninth.id));
+    try std.testing.expect(current.find(ninth.id) == null);
+    try next.terminal.queueInput("done\n");
+    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try next.terminal.runUntilExit(2000));
+
+    const independent = try sessions.startTerminal(allocator, lab, command);
+    try std.testing.expectEqual(@as(u64, 11), @backingInt(independent.id));
+    try std.testing.expect(current.find(independent.id) == null);
     try std.testing.expect(sessions.remove(allocator, work.slice()));
-    try std.testing.expect(sessions.find(work.slice()) == null);
-    try std.testing.expectEqual(independent, sessions.items.items[sessions.find(lab.slice()).?].find(main.slice()).?);
-    try independent.queueInput("done\n");
-    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try independent.runUntilExit(2000));
+    const other = &sessions.items.items[sessions.find(lab.slice()).?];
+    try std.testing.expectEqual(independent.terminal, other.find(independent.id).?);
+    try independent.terminal.queueInput("done\n");
+    try std.testing.expectEqual(Terminal.ChildExit{ .code = 7 }, try independent.terminal.runUntilExit(2000));
+    sessions.last_terminal_id = std.math.maxInt(u64);
+    try std.testing.expectError(error.TerminalIdExhausted, sessions.startTerminal(allocator, lab, command));
+    try std.testing.expectEqual(@as(usize, 1), other.terminals.items.len);
 }
 
 test "loopback reconnect observes the same child after canonical progress while detached" {
