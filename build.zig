@@ -32,19 +32,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     server.root_module.addImport("session_terminal", terminal);
-    const lua_api = b.addTranslateC(.{
-        .root_source_file = b.path("src/lua_api.h"),
+    const lua = b.dependency("lua_mod", .{
         .target = target,
         .optimize = optimize,
-    });
-    lua_api.linkSystemLibrary("lua5.5", .{ .use_pkg_config = .force });
-    const lua = b.createModule(.{
-        .root_source_file = b.path("src/Lua.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    lua.addImport("lua_api", lua_api.createModule());
-    const lua_tests = b.addTest(.{ .name = "session-lua", .root_module = lua });
+    }).module("lua");
     server.root_module.addImport("lua_mod", lua);
 
     const cli = b.addExecutable(.{
@@ -80,13 +71,11 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the terminal tests and audit owned Zig");
     check.dependOn(&integration.step);
     check.dependOn(&server.step);
-    check.dependOn(&lua_tests.step);
     check.dependOn(&audit.step);
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the terminal integration tests");
     tests.dependOn(&b.addRunArtifact(integration).step);
     tests.dependOn(&b.addRunArtifact(server).step);
-    tests.dependOn(&b.addRunArtifact(lua_tests).step);
     const cli_cases = .{
         .{ &.{}, "completion" },
         .{ &.{"--help"}, "completion" },

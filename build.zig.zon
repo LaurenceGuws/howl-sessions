@@ -4,6 +4,10 @@
     .fingerprint = 0x4f29d39baa9847e5,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .lua_mod = .{
+            .url = "git+https://github.com/LaurenceGuws/lua-mod.git#39ce6a98c3716fd99b880f70668b2a8d0b32214e",
+            .hash = "lua_mod-0.1.0-dev-Y3AD4fcnAADvahzAvA88UbfSxNt6sQ2H2t7GyvJ7f53p",
+        },
         .cli_mod = .{
             .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0",
             .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6",
