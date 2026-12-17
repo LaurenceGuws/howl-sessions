@@ -65,19 +65,17 @@ port="${endpoint##*:}"
 # The TCP development endpoint must not accept the named Unix stop hello.
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
 printf 'HS\x07\x0a' >&"$dev_fd"
-if IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd"; then
-    echo 'TCP unexpectedly acknowledged local stop' >&2
-    exit 1
-fi
+status=0
+IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd" 2>/dev/null || status=$?
+[[ $status == 1 && -z $wrong_receipt ]]
 exec {dev_fd}>&-
 
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
 padding=$(printf '%130s' '')
 printf 'HS\x07\x11\x04\x07default%b' "${padding// /\\000}" >&"$dev_fd"
-if IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd"; then
-    echo 'TCP unexpectedly acknowledged a new terminal' >&2
-    exit 1
-fi
+status=0
+IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd" 2>/dev/null || status=$?
+[[ $status == 1 && -z $wrong_receipt ]]
 exec {dev_fd}>&-
 
 printf 'return {servers={lab="tcp://127.0.0.1:%s"}}\n' "$port" > "$client_config"
