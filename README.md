@@ -54,7 +54,7 @@ can read one development snapshot from the printed endpoint:
 
     zig-out/bin/howl-session attach 127.0.0.1 4712
 
-The versioned handshake must finish before any snapshot is sent. Version 3
+The versioned handshake must finish before any snapshot is sent. Version 4
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
@@ -68,7 +68,13 @@ No newline is added. The request is limited to 4 KiB and must arrive in full
 before any bytes are queued. A receipt means accepted by the terminal queue,
 not executed by the child. No automatic replay occurs after disconnect.
 The snapshot is captured before the input; a fresh attach reads the newer
-view. Resize and continuous updates are not part of this cut.
+view. Resize is a separate one-shot action and conflicts with input:
+
+    howl-session attach 127.0.0.1 4712 --resize 30x100
+
+The server bounds the new geometry before mutation, prepares the VT, updates
+the PTY, then commits the VT. An accepted receipt means both now agree. A plain
+attach never resizes the child. Continuous updates are not part of this cut.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.

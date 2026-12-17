@@ -1,5 +1,5 @@
 //! Single-terminal TCP server for the reconnect qualification. The peer only borrows a terminal:
-//! one attachment can receive a snapshot and submit one bounded input message.
+//! one attachment can receive a snapshot and submit one control request.
 const Server = @This();
 const std = @import("std");
 const linux = std.os.linux;
@@ -9,15 +9,16 @@ const Config = @import("session_config");
 const Tcp = @import("session_tcp");
 const Wire = @import("session_wire");
 const turn_ms = 3000;
-const Phase = enum { hello, snapshot, input_header, input_body, result };
+const Phase = enum { hello, snapshot, request_header, request_body, result };
 
 const Peer = struct {
     fd: linux.fd_t,
     deadline: Tcp.Deadline,
     phase: Phase = .hello,
-    header: Wire.InputBytes = undefined,
+    header: Wire.RequestBytes = undefined,
     body: [Wire.max_input_bytes]u8 = undefined,
     length: usize = 0,
+    kind: Wire.Request.Kind = .input,
     received: usize = 0,
     frame: ?[]u8 = null,
     result: Wire.ResultBytes = undefined,
@@ -191,15 +192,15 @@ fn servicePeer(self: *Server, ready: i16) !void {
     }
     switch (peer.phase) {
         .snapshot, .result => if (ready & linux.POLL.OUT != 0) try self.writePeer(peer),
-        .hello, .input_header, .input_body => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
+        .hello, .request_header, .request_body => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
     }
 }
 
 fn readPeer(self: *Server, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.phase) {
         .hello => peer.header[0..Wire.attach.len],
-        .input_header => &peer.header,
-        .input_body => peer.body[0..peer.length],
+        .request_header => &peer.header,
+        .request_body => peer.body[0..peer.length],
         .snapshot, .result => return,
     };
     const suffix = buffer[peer.received..];
@@ -232,31 +233,45 @@ fn readPeer(self: *Server, peer: *Peer) !void {
             peer.attachment = self.last_attachment;
             peer.phase = .snapshot;
         },
-        .input_header => {
-            const request = Wire.Input.decode(&peer.header, peer.attachment) catch {
+        .request_header => {
+            const request = Wire.Request.decode(&peer.header, peer.attachment) catch {
                 self.detach();
                 return;
             };
             peer.length = request.length;
-            peer.phase = .input_body;
+            peer.kind = request.kind;
+            peer.phase = .request_body;
         },
-        .input_body => {
+        .request_body => {
             // One admission point, only after the entire fenced frame is
             // received. Nothing incomplete reaches the terminal input slot.
             peer.deadline = try Tcp.Deadline.start(turn_ms);
-            const outcome: Wire.InputResult = if (self.terminal.queueInput(buffer)) |_| .queued else |err| switch (err) {
-                error.InputPending => .busy,
-                error.ChildClosed => .closed,
-                error.InputTooLarge => {
-                    self.detach();
-                    return;
+            const outcome: Wire.ControlResult = switch (peer.kind) {
+                .input => if (self.terminal.queueInput(buffer)) |_| .accepted else |err| switch (err) {
+                    error.InputPending => .busy,
+                    error.ChildClosed => .closed,
+                    error.InputTooLarge => .failed,
                 },
+                .resize => self.resize(Wire.Size.decode(buffer[0..@sizeOf(Wire.Size.Bytes)])),
             };
             peer.result = outcome.encode(peer.attachment);
             peer.phase = .result;
         },
         .snapshot, .result => {},
     }
+}
+
+fn resize(self: *Server, size: Wire.Size) Wire.ControlResult {
+    if (self.terminal.child_exit != null or self.terminal.write_closed) return .closed;
+    const cells = Wire.gridCellCount(size.rows, size.cols) catch return .invalid_size;
+    std.debug.assert(cells != 0);
+    self.terminal.resize(size.rows, size.cols) catch |err| return switch (err) {
+        error.InvalidDimensions => .invalid_size,
+        error.InputPending => .busy,
+        error.NotStarted => .closed,
+        else => .failed,
+    };
+    return .accepted;
 }
 
 fn writePeer(self: *Server, peer: *Peer) !void {
@@ -284,7 +299,7 @@ fn writePeer(self: *Server, peer: *Peer) !void {
     peer.frame = null;
     peer.sent = 0;
     peer.deadline = try Tcp.Deadline.start(turn_ms);
-    peer.phase = .input_header;
+    peer.phase = .request_header;
 }
 
 fn detach(self: *Server) void {
@@ -328,7 +343,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         const invalid = try Tcp.connect(loop.endpoint());
         defer Tcp.close(invalid);
         try stepTest(&loop);
-        try sendTest(invalid, &.{ 'H', 'S', 4, 1 });
+        try sendTest(invalid, &.{ 'H', 'S', 5, 1 });
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
     }
@@ -341,7 +356,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         try std.testing.expect(loop.peer.?.frame == null);
         try sendTest(first, Wire.attach[2..]);
         const snap = try receiveSnapshot(&loop, first);
-        const incomplete = (Wire.Input{ .attachment = snap.attachment, .length = 6 }).encode();
+        const incomplete = (Wire.Request{ .kind = .input, .attachment = snap.attachment, .length = 6 }).encode();
         try sendTest(first, &incomplete);
         try stepTest(&loop);
         try sendTest(first, "wrong");
@@ -349,7 +364,7 @@ test "loopback reconnect observes the same child after canonical progress while 
             if (loop.peer.?.received == 5) break;
             try stepTest(&loop);
         }
-        try std.testing.expectEqual(Phase.input_body, loop.peer.?.phase);
+        try std.testing.expectEqual(Phase.request_body, loop.peer.?.phase);
         try std.testing.expectEqual(@as(usize, 5), loop.peer.?.received);
         break :blk snap;
     };
@@ -380,13 +395,13 @@ test "loopback reconnect observes the same child after canonical progress while 
     try std.testing.expect(after.revision > before.revision);
     try std.testing.expect(after.attachment > before.attachment);
     const finish = "finish\n";
-    const request = (Wire.Input{ .attachment = after.attachment, .length = finish.len }).encode();
+    const request = (Wire.Request{ .kind = .input, .attachment = after.attachment, .length = finish.len }).encode();
     try sendTest(second, &request);
     try stepTest(&loop);
     try sendTest(second, finish);
     var receipt: Wire.ResultBytes = undefined;
     try receiveTest(&loop, second, &receipt);
-    try std.testing.expectEqual(Wire.InputResult.queued, try Wire.InputResult.decode(&receipt, after.attachment));
+    try std.testing.expectEqual(Wire.ControlResult.accepted, try Wire.ControlResult.decode(&receipt, after.attachment));
     for (0..120) |_| {
         if (terminal.output_closed and terminal.child_exit != null) break;
         try stepTest(&loop);

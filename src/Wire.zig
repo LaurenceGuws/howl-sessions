@@ -1,9 +1,9 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-/// Version three adds one input request to the full-screen text view.
-pub const attach = [4]u8{ 'H', 'S', 3, 1 };
-const snapshot_tag = [4]u8{ 'H', 'S', 3, 2 };
+/// Version four admits one input or resize request after attach.
+pub const attach = [4]u8{ 'H', 'S', 4, 1 };
+const snapshot_tag = [4]u8{ 'H', 'S', 4, 2 };
 /// Limits for the first full-view protocol.
 pub const max_axis = 512;
 /// Limits retained and encoded work per snapshot.
@@ -16,46 +16,86 @@ pub const HeaderBytes = [33]u8;
 
 /// Bound for one raw terminal input submission.
 pub const max_input_bytes = 4096;
-const input_tag = [4]u8{ 'H', 'S', 3, 3 };
-const result_tag = [4]u8{ 'H', 'S', 3, 4 };
-/// Raw input header: tag, attachment ID, payload length.
-pub const InputBytes = [14]u8;
+const input_tag = [4]u8{ 'H', 'S', 4, 3 };
+const resize_tag = [4]u8{ 'H', 'S', 4, 5 };
+const result_tag = [4]u8{ 'H', 'S', 4, 4 };
+/// Control header: tag, attachment ID, payload length.
+pub const RequestBytes = [14]u8;
 /// Input result: tag, attachment ID, outcome code.
 pub const ResultBytes = [13]u8;
 
 /// One complete request, always fenced to its sending attachment.
-pub const Input = struct {
+pub const Request = struct {
+    kind: Kind,
     attachment: u64,
     length: u16,
 
+    /// Control kinds sharing a bounded, attachment-fenced envelope.
+    pub const Kind = enum { input, resize };
+
     /// Encodes a header before the payload; it never copies the payload.
-    pub fn encode(self: Input) InputBytes {
-        var bytes: InputBytes = undefined;
-        bytes[0..4].* = input_tag;
+    pub fn encode(self: Request) RequestBytes {
+        var bytes: RequestBytes = undefined;
+        bytes[0..4].* = switch (self.kind) {
+            .input => input_tag,
+            .resize => resize_tag,
+        };
         std.mem.writeInt(u64, bytes[4..12], self.attachment, .big);
         std.mem.writeInt(u16, bytes[12..14], self.length, .big);
         return bytes;
     }
 
-    /// Rejects stale attachments and invalid lengths before any input is queued.
-    pub fn decode(bytes: *const InputBytes, attachment: u64) !Input {
-        if (!std.mem.eql(u8, bytes[0..4], &input_tag)) return error.InvalidInputFrame;
+    /// Rejects stale attachments and invalid payload lengths before mutation.
+    pub fn decode(bytes: *const RequestBytes, attachment: u64) !Request {
+        const kind: Kind = if (std.mem.eql(u8, bytes[0..4], &input_tag))
+            .input
+        else if (std.mem.eql(u8, bytes[0..4], &resize_tag))
+            .resize
+        else
+            return error.InvalidRequestFrame;
         const id = std.mem.readInt(u64, bytes[4..12], .big);
         const length = std.mem.readInt(u16, bytes[12..14], .big);
-        if (id == 0 or id != attachment or length == 0 or length > max_input_bytes)
-            return error.InvalidInputFrame;
-        return .{ .attachment = id, .length = length };
+        if (id == 0 or id != attachment) return error.InvalidRequestFrame;
+        switch (kind) {
+            .input => if (length == 0 or length > max_input_bytes) return error.InvalidRequestFrame,
+            .resize => if (length != @sizeOf(Size.Bytes)) return error.InvalidRequestFrame,
+        }
+        return .{ .kind = kind, .attachment = id, .length = length };
     }
 };
 
-/// Queue admission result; queued does not mean execution by the child.
-pub const InputResult = enum(u8) {
-    queued = 0,
+/// Canonical row/column dimensions; zero and over-budget values are rejected by the server.
+pub const Size = struct {
+    rows: u16,
+    cols: u16,
+
+    /// Only two big-endian integers, in row/column order.
+    pub const Bytes = [4]u8;
+
+    /// Encodes the fixed-width resize payload.
+    pub fn encode(self: Size) Bytes {
+        var bytes: Bytes = undefined;
+        std.mem.writeInt(u16, bytes[0..2], self.rows, .big);
+        std.mem.writeInt(u16, bytes[2..4], self.cols, .big);
+        return bytes;
+    }
+
+    /// Decodes a size from the already length-checked payload.
+    pub fn decode(bytes: *const Bytes) Size {
+        return .{ .rows = std.mem.readInt(u16, bytes[0..2], .big), .cols = std.mem.readInt(u16, bytes[2..4], .big) };
+    }
+};
+
+/// An accepted input was queued; an accepted resize applied to PTY and VT.
+pub const ControlResult = enum(u8) {
+    accepted = 0,
     busy = 1,
     closed = 2,
+    invalid_size = 3,
+    failed = 4,
 
     /// Encodes the admission outcome for exactly one attachment.
-    pub fn encode(self: InputResult, attachment: u64) ResultBytes {
+    pub fn encode(self: ControlResult, attachment: u64) ResultBytes {
         var bytes: ResultBytes = undefined;
         bytes[0..4].* = result_tag;
         std.mem.writeInt(u64, bytes[4..12], attachment, .big);
@@ -64,28 +104,40 @@ pub const InputResult = enum(u8) {
     }
 
     /// Rejects malformed receipts and receipts for a different attachment.
-    pub fn decode(bytes: *const ResultBytes, attachment: u64) !InputResult {
+    pub fn decode(bytes: *const ResultBytes, attachment: u64) !ControlResult {
         if (!std.mem.eql(u8, bytes[0..4], &result_tag) or
             attachment == 0 or std.mem.readInt(u64, bytes[4..12], .big) != attachment)
-            return error.InvalidInputResult;
+            return error.InvalidControlResult;
         return switch (bytes[12]) {
-            0 => .queued,
+            0 => .accepted,
             1 => .busy,
             2 => .closed,
-            else => error.InvalidInputResult,
+            3 => .invalid_size,
+            4 => .failed,
+            else => error.InvalidControlResult,
         };
     }
 };
 
 test "input headers and acknowledgments reject stale attachments and over-budget data" {
-    var bytes = (Input{ .attachment = 4, .length = max_input_bytes }).encode();
-    try std.testing.expectEqual(@as(u16, max_input_bytes), (try Input.decode(&bytes, 4)).length);
-    try std.testing.expectError(error.InvalidInputFrame, Input.decode(&bytes, 5));
+    var bytes = (Request{ .kind = .input, .attachment = 4, .length = max_input_bytes }).encode();
+    try std.testing.expectEqual(@as(u16, max_input_bytes), (try Request.decode(&bytes, 4)).length);
+    try std.testing.expectError(error.InvalidRequestFrame, Request.decode(&bytes, 5));
     std.mem.writeInt(u16, bytes[12..14], max_input_bytes + 1, .big);
-    try std.testing.expectError(error.InvalidInputFrame, Input.decode(&bytes, 4));
-    const ack = InputResult.queued.encode(4);
-    try std.testing.expectEqual(InputResult.queued, try InputResult.decode(&ack, 4));
-    try std.testing.expectError(error.InvalidInputResult, InputResult.decode(&ack, 5));
+    try std.testing.expectError(error.InvalidRequestFrame, Request.decode(&bytes, 4));
+    const ack = ControlResult.accepted.encode(4);
+    try std.testing.expectEqual(ControlResult.accepted, try ControlResult.decode(&ack, 4));
+    try std.testing.expectError(error.InvalidControlResult, ControlResult.decode(&ack, 5));
+}
+
+test "resize shares attachment fencing but requires exactly one size payload" {
+    var bytes = (Request{ .kind = .resize, .attachment = 4, .length = @sizeOf(Size.Bytes) }).encode();
+    try std.testing.expectEqual(Request.Kind.resize, (try Request.decode(&bytes, 4)).kind);
+    try std.testing.expectError(error.InvalidRequestFrame, Request.decode(&bytes, 5));
+    bytes[13] = 3;
+    try std.testing.expectError(error.InvalidRequestFrame, Request.decode(&bytes, 4));
+    const payload = (Size{ .rows = 5, .cols = 40 }).encode();
+    try std.testing.expectEqual(Size{ .rows = 5, .cols = 40 }, Size.decode(&payload));
 }
 
 test "unsupported geometry and untrusted lengths are rejected" {

@@ -1,4 +1,4 @@
-//! Foreground attach with an optional one-shot literal input submission.
+//! Foreground attach with an optional one-shot input or resize request.
 const std = @import("std");
 const linux = std.os.linux;
 const Tcp = @import("session_tcp");
@@ -20,9 +20,13 @@ pub const Snapshot = struct {
     }
 };
 
+/// Optional single control request after the initial snapshot.
+pub const Action = union(enum) { observe, input: []const u8, resize: Wire.Size };
+
 /// Connects, sends the versioned attach request, and reads one bounded snapshot.
-pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, input: ?[]const u8, timeout_ms: u32) !Snapshot {
-    if (input) |bytes| if (bytes.len == 0 or bytes.len > Wire.max_input_bytes) return error.InvalidInputSize;
+pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, action: Action, timeout_ms: u32) !Snapshot {
+    if (action == .input and (action.input.len == 0 or action.input.len > Wire.max_input_bytes))
+        return error.InvalidInputSize;
     const deadline = try Tcp.Deadline.start(timeout_ms);
     const fd = try Tcp.connect(endpoint);
     defer Tcp.close(fd);
@@ -41,19 +45,27 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, inp
     errdefer allocator.free(body);
     try readAll(fd, deadline, body);
     try Wire.validate(header, body);
-    if (input) |payload| {
-        const request = (Wire.Input{ .attachment = header.attachment, .length = @intCast(payload.len) }).encode();
-        try writeAll(fd, deadline, &request);
-        writeAll(fd, deadline, payload) catch return error.InputOutcomeUnknown;
-        var ack: Wire.ResultBytes = undefined;
-        readAll(fd, deadline, &ack) catch return error.InputOutcomeUnknown;
-        switch (Wire.InputResult.decode(&ack, header.attachment) catch return error.InputOutcomeUnknown) {
-            .queued => {},
-            .busy => return error.InputBusy,
-            .closed => return error.ChildClosed,
-        }
+    switch (action) {
+        .observe => {},
+        .input => |payload| try control(fd, deadline, header.attachment, .input, payload),
+        .resize => |size| try control(fd, deadline, header.attachment, .resize, &size.encode()),
     }
     return .{ .header = header, .body = body };
+}
+
+fn control(fd: linux.fd_t, deadline: Tcp.Deadline, attachment: u64, kind: Wire.Request.Kind, payload: []const u8) !void {
+    const request = (Wire.Request{ .kind = kind, .attachment = attachment, .length = @intCast(payload.len) }).encode();
+    try writeAll(fd, deadline, &request);
+    writeAll(fd, deadline, payload) catch return error.ControlOutcomeUnknown;
+    var ack: Wire.ResultBytes = undefined;
+    readAll(fd, deadline, &ack) catch return error.ControlOutcomeUnknown;
+    switch (Wire.ControlResult.decode(&ack, attachment) catch return error.ControlOutcomeUnknown) {
+        .accepted => {},
+        .busy => return error.TerminalBusy,
+        .closed => return error.ChildClosed,
+        .invalid_size => return error.InvalidTerminalSize,
+        .failed => return error.ControlFailed,
+    }
 }
 
 fn writeAll(fd: linux.fd_t, deadline: Tcp.Deadline, bytes: []const u8) !void {

@@ -133,5 +133,10 @@ pub fn build(b: *std.Build) void {
     external.expectStdErrMatch("non-loopback listening requires peer authentication");
     external.expectExitCode(2);
     tests.dependOn(&external.step);
+    const conflicts = b.addRunArtifact(cli);
+    conflicts.addArgs(&.{ "attach", "127.0.0.1", "4712", "--input", "not sent", "--resize", "5x40" });
+    conflicts.expectStdErrMatch("conflict");
+    conflicts.expectExitCode(2);
+    tests.dependOn(&conflicts.step);
     b.default_step = check;
 }
