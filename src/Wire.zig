@@ -1,9 +1,9 @@
 //! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-/// Version two carries a complete visible text grid, not the v1 single row.
-pub const attach = [4]u8{ 'H', 'S', 2, 1 };
-const snapshot_tag = [4]u8{ 'H', 'S', 2, 2 };
+/// Version three adds one input request to the full-screen text view.
+pub const attach = [4]u8{ 'H', 'S', 3, 1 };
+const snapshot_tag = [4]u8{ 'H', 'S', 3, 2 };
 /// Limits for the first full-view protocol.
 pub const max_axis = 512;
 /// Limits retained and encoded work per snapshot.
@@ -13,6 +13,80 @@ pub const max_cluster_bytes = 96;
 const max_body = max_cells * (1 + max_cluster_bytes);
 /// Tag, identity, revision, length, geometry and cursor.
 pub const HeaderBytes = [33]u8;
+
+/// Bound for one raw terminal input submission.
+pub const max_input_bytes = 4096;
+const input_tag = [4]u8{ 'H', 'S', 3, 3 };
+const result_tag = [4]u8{ 'H', 'S', 3, 4 };
+/// Raw input header: tag, attachment ID, payload length.
+pub const InputBytes = [14]u8;
+/// Input result: tag, attachment ID, outcome code.
+pub const ResultBytes = [13]u8;
+
+/// One complete request, always fenced to its sending attachment.
+pub const Input = struct {
+    attachment: u64,
+    length: u16,
+
+    /// Encodes a header before the payload; it never copies the payload.
+    pub fn encode(self: Input) InputBytes {
+        var bytes: InputBytes = undefined;
+        bytes[0..4].* = input_tag;
+        std.mem.writeInt(u64, bytes[4..12], self.attachment, .big);
+        std.mem.writeInt(u16, bytes[12..14], self.length, .big);
+        return bytes;
+    }
+
+    /// Rejects stale attachments and invalid lengths before any input is queued.
+    pub fn decode(bytes: *const InputBytes, attachment: u64) !Input {
+        if (!std.mem.eql(u8, bytes[0..4], &input_tag)) return error.InvalidInputFrame;
+        const id = std.mem.readInt(u64, bytes[4..12], .big);
+        const length = std.mem.readInt(u16, bytes[12..14], .big);
+        if (id == 0 or id != attachment or length == 0 or length > max_input_bytes)
+            return error.InvalidInputFrame;
+        return .{ .attachment = id, .length = length };
+    }
+};
+
+/// Queue admission result; queued does not mean execution by the child.
+pub const InputResult = enum(u8) {
+    queued = 0,
+    busy = 1,
+    closed = 2,
+
+    /// Encodes the admission outcome for exactly one attachment.
+    pub fn encode(self: InputResult, attachment: u64) ResultBytes {
+        var bytes: ResultBytes = undefined;
+        bytes[0..4].* = result_tag;
+        std.mem.writeInt(u64, bytes[4..12], attachment, .big);
+        bytes[12] = @backingInt(self);
+        return bytes;
+    }
+
+    /// Rejects malformed receipts and receipts for a different attachment.
+    pub fn decode(bytes: *const ResultBytes, attachment: u64) !InputResult {
+        if (!std.mem.eql(u8, bytes[0..4], &result_tag) or
+            attachment == 0 or std.mem.readInt(u64, bytes[4..12], .big) != attachment)
+            return error.InvalidInputResult;
+        return switch (bytes[12]) {
+            0 => .queued,
+            1 => .busy,
+            2 => .closed,
+            else => error.InvalidInputResult,
+        };
+    }
+};
+
+test "input headers and acknowledgments reject stale attachments and over-budget data" {
+    var bytes = (Input{ .attachment = 4, .length = max_input_bytes }).encode();
+    try std.testing.expectEqual(@as(u16, max_input_bytes), (try Input.decode(&bytes, 4)).length);
+    try std.testing.expectError(error.InvalidInputFrame, Input.decode(&bytes, 5));
+    std.mem.writeInt(u16, bytes[12..14], max_input_bytes + 1, .big);
+    try std.testing.expectError(error.InvalidInputFrame, Input.decode(&bytes, 4));
+    const ack = InputResult.queued.encode(4);
+    try std.testing.expectEqual(InputResult.queued, try InputResult.decode(&ack, 4));
+    try std.testing.expectError(error.InvalidInputResult, InputResult.decode(&ack, 5));
+}
 
 test "unsupported geometry and untrusted lengths are rejected" {
     var header = (Header{ .attachment = 1, .revision = 3, .rows = 2, .cols = 2, .cursor_row = 0, .cursor_col = 0, .cursor_visible = true, .length = 4 }).encode();

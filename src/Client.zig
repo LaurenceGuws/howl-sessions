@@ -1,4 +1,4 @@
-//! One read-only foreground attach. No input or resize requests yet.
+//! Foreground attach with an optional one-shot literal input submission.
 const std = @import("std");
 const linux = std.os.linux;
 const Tcp = @import("session_tcp");
@@ -21,7 +21,8 @@ pub const Snapshot = struct {
 };
 
 /// Connects, sends the versioned attach request, and reads one bounded snapshot.
-pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, timeout_ms: u32) !Snapshot {
+pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, input: ?[]const u8, timeout_ms: u32) !Snapshot {
+    if (input) |bytes| if (bytes.len == 0 or bytes.len > Wire.max_input_bytes) return error.InvalidInputSize;
     const deadline = try Tcp.Deadline.start(timeout_ms);
     const fd = try Tcp.connect(endpoint);
     defer Tcp.close(fd);
@@ -32,7 +33,31 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, tim
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&connect_error), &length)) != .SUCCESS or
         length != @sizeOf(c_int) or connect_error != 0) return error.ConnectFailed;
 
-    var request: []const u8 = &Wire.attach;
+    try writeAll(fd, deadline, &Wire.attach);
+    var bytes: Wire.HeaderBytes = undefined;
+    try readAll(fd, deadline, &bytes);
+    const header = try Wire.Header.decode(&bytes);
+    const body = try allocator.alloc(u8, header.length);
+    errdefer allocator.free(body);
+    try readAll(fd, deadline, body);
+    try Wire.validate(header, body);
+    if (input) |payload| {
+        const request = (Wire.Input{ .attachment = header.attachment, .length = @intCast(payload.len) }).encode();
+        try writeAll(fd, deadline, &request);
+        writeAll(fd, deadline, payload) catch return error.InputOutcomeUnknown;
+        var ack: Wire.ResultBytes = undefined;
+        readAll(fd, deadline, &ack) catch return error.InputOutcomeUnknown;
+        switch (Wire.InputResult.decode(&ack, header.attachment) catch return error.InputOutcomeUnknown) {
+            .queued => {},
+            .busy => return error.InputBusy,
+            .closed => return error.ChildClosed,
+        }
+    }
+    return .{ .header = header, .body = body };
+}
+
+fn writeAll(fd: linux.fd_t, deadline: Tcp.Deadline, bytes: []const u8) !void {
+    var request = bytes;
     while (request.len != 0) {
         try wait(fd, linux.POLL.OUT, deadline);
         const sent = linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0);
@@ -45,14 +70,6 @@ pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, tim
             else => return error.SendFailed,
         }
     }
-    var bytes: Wire.HeaderBytes = undefined;
-    try readAll(fd, deadline, &bytes);
-    const header = try Wire.Header.decode(&bytes);
-    const body = try allocator.alloc(u8, header.length);
-    errdefer allocator.free(body);
-    try readAll(fd, deadline, body);
-    try Wire.validate(header, body);
-    return .{ .header = header, .body = body };
 }
 
 fn readAll(fd: linux.fd_t, deadline: Tcp.Deadline, output: []u8) !void {

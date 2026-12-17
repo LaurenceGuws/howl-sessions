@@ -28,10 +28,16 @@ const root: G.Command = .{
         .examples = &.{"howl-session serve --config server.lua -- /usr/bin/bash"},
     }, .{
         .name = "attach",
-        .description = "Read one snapshot from a running Sessions server",
+        .description = "Read a snapshot and optionally submit literal input",
         .action = .attach,
         .help_standalone = true,
         .delimiter = .forbidden,
+        .options = &.{.{
+            .name = "input",
+            .kind = .text,
+            .value_syntax = .literal,
+            .description = "Queue one literal input chunk; no newline is added",
+        }},
         .arguments = &.{
             .{ .name = "IPV4", .description = "Numeric IPv4 address" },
             .{ .name = "PORT", .kind = .unsigned, .description = "TCP port" },
@@ -81,16 +87,20 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach => attach(init.gpa, call.argument(0).?.text, call.argument(1).?.unsigned, writer) catch |err| {
+                .attach => attach(init.gpa, call.argument(0).?.text, call.argument(1).?.unsigned, if (call.option("input")) |value| value.text else null, writer) catch |err| {
                     const message = switch (err) {
                         error.InvalidPort => "port must be 1 through 65535",
                         error.InvalidAddress => "use a numeric IPv4 address",
                         error.AttachTimedOut => "server did not complete the attach handshake in time",
+                        error.InvalidInputSize => "input must be 1 through 4096 bytes",
+                        error.InputOutcomeUnknown => "input acknowledgment missing; do not resend automatically",
+                        error.InputBusy => "server input queue busy; no input accepted",
+                        error.ChildClosed => "child input closed; no input accepted",
                         else => @errorName(err),
                     };
                     try reportError(init, "attach", message);
                     return switch (err) {
-                        error.InvalidPort, error.InvalidAddress => 2,
+                        error.InvalidPort, error.InvalidAddress, error.InvalidInputSize => 2,
                         else => 1,
                     };
                 },
@@ -131,16 +141,17 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, out: *std.Io.Writer) !void {
+fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, input: ?[]const u8, out: *std.Io.Writer) !void {
     if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
     const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
-    const snapshot = try Client.attach(allocator, endpoint, 3000);
+    const snapshot = try Client.attach(allocator, endpoint, input, 3000);
     defer snapshot.deinit(allocator);
     const header = snapshot.header;
     try out.print("attachment {d} revision {d} size {d}x{d} cursor {d},{d} visible={}\n", .{
         header.attachment, header.revision, header.rows, header.cols, header.cursor_row, header.cursor_col, header.cursor_visible,
     });
     try snapshot.write(out);
+    if (input != null) try out.writeAll("input queued\n");
 }
 
 fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {

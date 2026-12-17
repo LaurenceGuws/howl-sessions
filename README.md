@@ -54,13 +54,21 @@ can read one development snapshot from the printed endpoint:
 
     zig-out/bin/howl-session attach 127.0.0.1 4712
 
-The versioned handshake must finish before any snapshot is sent. Version 2
+The versioned handshake must finish before any snapshot is sent. Version 3
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
 The server holds one owned frame with a send deadline. Styling and line
-presentation are not encoded yet. Attach is read-only and does not grant
-input or resize rights.
+presentation are not encoded yet. Plain attach is read-only. Use an optional
+literal input chunk to queue one request on the same attachment:
+
+    howl-session attach 127.0.0.1 4712 --input "$input_bytes"
+
+No newline is added. The request is limited to 4 KiB and must arrive in full
+before any bytes are queued. A receipt means accepted by the terminal queue,
+not executed by the child. No automatic replay occurs after disconnect.
+The snapshot is captured before the input; a fresh attach reads the newer
+view. Resize and continuous updates are not part of this cut.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
