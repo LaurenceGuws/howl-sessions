@@ -1,0 +1,246 @@
+//! One line-oriented foreground client. Socket, stdin and display have
+//! separate readiness; display consumption only governs the snapshot credit.
+const std = @import("std");
+const linux = std.os.linux;
+const Tcp = @import("session_tcp");
+const Wire = @import("session_wire");
+const Client = @import("Client.zig");
+const Drive = @This();
+const turn_ms = 3000;
+const Receive = enum { tag, snapshot_header, snapshot_body, result };
+const Send = enum { idle, input, seen };
+
+allocator: std.mem.Allocator,
+socket: linux.fd_t,
+display: linux.fd_t,
+attachment: ?u64 = null,
+revision: u64 = 0,
+stdin_open: bool = true,
+socket_open: bool = true,
+receive: Receive = .tag,
+header: Wire.HeaderBytes = undefined,
+snapshot_header: Wire.Header = undefined,
+body: ?[]u8 = null,
+received: usize = 0,
+read_until: ?Tcp.Deadline = null,
+input: [@sizeOf(Wire.RequestBytes) + Wire.max_input_bytes]u8 = undefined,
+input_len: usize = 0,
+input_until: ?Tcp.Deadline = null,
+seen: Wire.SeenBytes = undefined,
+seen_pending: bool = false,
+sending: Send = .idle,
+sent: usize = 0,
+output: ?[]u8 = null,
+output_sent: usize = 0,
+drain_until: ?Tcp.Deadline = null,
+
+/// Runs the client without changing local tty modes or inherited file flags.
+pub fn run(init: std.process.Init, endpoint: std.Io.net.Ip4Address) !void {
+    const fd = try Client.openDrive(endpoint);
+    defer Tcp.close(fd);
+    const stdout = std.Io.File.stdout();
+    const kind = (try stdout.stat(init.io)).kind;
+    // Reopen pipes and terminals as a separate open file description so
+    // NONBLOCK cannot leak to the parent shell. Do not reopen regular files:
+    // their inherited offset and redirection semantics must be preserved.
+    const separate = kind == .named_pipe or kind == .character_device;
+    const display = if (separate) try std.posix.openat(std.Io.Dir.cwd().handle, "/proc/self/fd/1", .{
+        .ACCMODE = .WRONLY,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    }, 0) else stdout.handle;
+    defer if (separate) Tcp.close(display);
+
+    var drive: Drive = .{ .allocator = init.gpa, .socket = fd, .display = display, .read_until = try Tcp.Deadline.start(turn_ms) };
+    defer {
+        if (drive.body) |buffer| init.gpa.free(buffer);
+        if (drive.output) |buffer| init.gpa.free(buffer);
+    }
+    while (drive.socket_open or drive.output != null)
+        try drive.step(std.Io.File.stdin().handle);
+    if (drive.input_until != null) return error.ControlOutcomeUnknown;
+}
+
+fn step(self: *Drive, input_fd: linux.fd_t) !void {
+    var timeout: i32 = -1;
+    for ([_]?Tcp.Deadline{ self.read_until, self.input_until, self.drain_until }, 0..) |limit, index| {
+        if (limit) |deadline| {
+            const remaining = try deadline.remaining();
+            if (remaining == 0) return switch (index) {
+                0 => error.AttachTimedOut,
+                1 => error.ControlOutcomeUnknown,
+                else => error.DisplayStalled,
+            };
+            timeout = if (timeout < 0) remaining else @min(timeout, remaining);
+        }
+    }
+    if (self.sending == .idle) {
+        if (self.seen_pending)
+            self.sending = .seen
+        else if (self.input_len != 0)
+            self.sending = .input;
+    }
+    var fds = [_]linux.pollfd{
+        .{ .fd = if (self.socket_open) self.socket else -1, .events = linux.POLL.IN | (if (self.sending != .idle) @as(i16, linux.POLL.OUT) else 0) },
+        .{ .fd = if (self.stdin_open and self.socket_open and self.attachment != null and self.input_until == null) input_fd else -1, .events = linux.POLL.IN },
+        .{ .fd = if (self.output != null) self.display else -1, .events = linux.POLL.OUT },
+    };
+    switch (linux.errno(linux.poll(&fds, fds.len, timeout))) {
+        .SUCCESS => {},
+        .INTR => return,
+        else => return error.PollFailed,
+    }
+    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readSocket();
+    if (fds[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0)
+        return if (self.input_until != null) error.ControlOutcomeUnknown else error.PeerClosed;
+    if (self.socket_open and fds[0].revents & linux.POLL.OUT != 0) try self.writeSocket();
+    if (fds[1].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readInput(input_fd);
+    if (fds[1].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.StdinFailed;
+    if (fds[2].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) return error.DisplayClosed;
+    if (fds[2].revents & linux.POLL.OUT != 0) try self.writeDisplay();
+}
+
+fn readInput(self: *Drive, fd: linux.fd_t) !void {
+    if (!self.socket_open) return;
+    const header_len = @sizeOf(Wire.RequestBytes);
+    const data = self.input[header_len..];
+    const read = linux.read(fd, data.ptr, data.len);
+    switch (linux.errno(read)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => {},
+        else => return error.StdinFailed,
+    }
+    if (read == 0) {
+        self.stdin_open = false;
+        return;
+    }
+    const header: Wire.Request = .{ .kind = .input, .attachment = self.attachment.?, .length = @intCast(read) };
+    self.input[0..header_len].* = header.encode();
+    self.input_len = header_len + read;
+    self.input_until = try Tcp.Deadline.start(turn_ms);
+}
+
+fn readSocket(self: *Drive) !void {
+    const target: []u8 = switch (self.receive) {
+        .tag => self.header[0..4],
+        .snapshot_header => &self.header,
+        .snapshot_body => self.body.?,
+        .result => self.header[0..@sizeOf(Wire.ResultBytes)],
+    };
+    const tail = target[self.received..];
+    const read = linux.recvfrom(self.socket, tail.ptr, tail.len, 0, null, null);
+    switch (linux.errno(read)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => {},
+        else => return if (self.input_until != null) error.ControlOutcomeUnknown else error.ReceiveFailed,
+    }
+    if (read == 0) {
+        if (self.receive != .tag or self.received != 0 or self.attachment == null) return error.PeerClosed;
+        self.socket_open = false;
+        self.read_until = null;
+        if (self.output != null) self.drain_until = try Tcp.Deadline.start(turn_ms);
+        return;
+    }
+    if (self.read_until == null) self.read_until = try Tcp.Deadline.start(turn_ms);
+    self.received += read;
+    if (self.received != target.len) return;
+    switch (self.receive) {
+        .tag => {
+            self.receive = if (std.mem.eql(u8, target, &Wire.snapshot_tag))
+                .snapshot_header
+            else if (std.mem.eql(u8, target, &Wire.result_tag) and self.input_until != null)
+                .result
+            else
+                return error.InvalidDriveFrame;
+        },
+        .snapshot_header => {
+            if (self.output != null or self.seen_pending) return error.InvalidDriveFrame;
+            self.snapshot_header = try Wire.Header.decode(&self.header);
+            if (self.attachment) |attachment| {
+                if (self.snapshot_header.attachment != attachment or self.snapshot_header.revision <= self.revision)
+                    return error.InvalidWatchSequence;
+            }
+            self.body = try self.allocator.alloc(u8, self.snapshot_header.length);
+            self.receive = .snapshot_body;
+            self.received = 0;
+        },
+        .snapshot_body => {
+            const body = self.body.?;
+            try self.render(body);
+            self.allocator.free(body);
+            self.body = null;
+            self.attachment = self.snapshot_header.attachment;
+            self.revision = self.snapshot_header.revision;
+            self.nextFrame();
+        },
+        .result => {
+            const result = try Wire.ControlResult.decode(self.header[0..@sizeOf(Wire.ResultBytes)], self.attachment.?);
+            switch (result) {
+                .accepted => {},
+                .busy => return error.TerminalBusy,
+                .closed => return error.ChildClosed,
+                else => return error.ControlFailed,
+            }
+            self.input_until = null;
+            self.nextFrame();
+        },
+    }
+}
+
+fn nextFrame(self: *Drive) void {
+    self.receive = .tag;
+    self.received = 0;
+    self.read_until = null;
+}
+
+fn render(self: *Drive, body: []const u8) !void {
+    var storage: std.Io.Writer.Allocating = .init(self.allocator);
+    defer storage.deinit();
+    const header = self.snapshot_header;
+    try storage.writer.print("attachment {d} revision {d} size {d}x{d}\n", .{ header.attachment, header.revision, header.rows, header.cols });
+    try Wire.writeRows(header, body, &storage.writer);
+    self.output = try storage.toOwnedSlice();
+    self.output_sent = 0;
+}
+
+fn writeDisplay(self: *Drive) !void {
+    const output = self.output orelse return;
+    const tail = output[self.output_sent..];
+    const written = linux.write(self.display, tail.ptr, @min(4096, tail.len));
+    switch (linux.errno(written)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => if (written == 0) return error.DisplayClosed,
+        else => return error.DisplayClosed,
+    }
+    self.output_sent += written;
+    if (self.output_sent != output.len) return;
+    self.allocator.free(output);
+    self.output = null;
+    self.seen = (Wire.Seen{ .attachment = self.attachment.?, .revision = self.revision }).encode();
+    self.seen_pending = true;
+}
+
+fn writeSocket(self: *Drive) !void {
+    const bytes: []const u8 = switch (self.sending) {
+        .idle => return,
+        .input => self.input[0..self.input_len],
+        .seen => &self.seen,
+    };
+    const tail = bytes[self.sent..];
+    const written = linux.sendto(self.socket, tail.ptr, tail.len, linux.MSG.NOSIGNAL, null, 0);
+    switch (linux.errno(written)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => if (written == 0) return error.PeerClosed,
+        else => return if (self.input_until != null) error.ControlOutcomeUnknown else error.SendFailed,
+    }
+    self.sent += written;
+    if (self.sent != bytes.len) return;
+    switch (self.sending) {
+        .input => self.input_len = 0,
+        .seen => self.seen_pending = false,
+        .idle => {},
+    }
+    self.sending = .idle;
+    self.sent = 0;
+}

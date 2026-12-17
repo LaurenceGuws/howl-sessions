@@ -113,6 +113,15 @@ pub const Watch = struct {
     }
 };
 
+/// Opens duplex mode with the ordinary attachment handshake deadline.
+pub fn openDrive(endpoint: std.Io.net.Ip4Address) !linux.fd_t {
+    const deadline = try Tcp.Deadline.start(3000);
+    const fd = try connect(endpoint, deadline);
+    errdefer Tcp.close(fd);
+    try writeAll(fd, deadline, &Wire.drive);
+    return fd;
+}
+
 fn connect(endpoint: std.Io.net.Ip4Address, deadline: Tcp.Deadline) !linux.fd_t {
     const fd = try Tcp.connect(endpoint);
     errdefer Tcp.close(fd);

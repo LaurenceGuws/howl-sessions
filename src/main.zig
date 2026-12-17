@@ -4,6 +4,7 @@ const cli = @import("cli");
 const build_options = @import("build_options");
 const Foreground = @import("Foreground.zig");
 const Client = @import("Client.zig");
+const Drive = @import("Drive.zig");
 
 const Action = enum { attach, completion, serve };
 const Shell = enum { bash, fish, zsh, nu, pwsh };
@@ -45,11 +46,17 @@ const root: G.Command = .{
         }, .{
             .name = "watch",
             .description = "Stay attached for read-only updates",
+        }, .{
+            .name = "drive",
+            .description = "Stay attached and forward standard input",
         } },
         .relations = &.{
             .{ .kind = .conflicts, .option = "input", .other = "resize" },
             .{ .kind = .conflicts, .option = "watch", .other = "input" },
             .{ .kind = .conflicts, .option = "watch", .other = "resize" },
+            .{ .kind = .conflicts, .option = "drive", .other = "watch" },
+            .{ .kind = .conflicts, .option = "drive", .other = "input" },
+            .{ .kind = .conflicts, .option = "drive", .other = "resize" },
         },
         .arguments = &.{
             .{ .name = "IPV4", .description = "Numeric IPv4 address" },
@@ -101,12 +108,13 @@ pub fn main(init: std.process.Init) !u8 {
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
                 .attach => attach(
-                    init.gpa,
+                    init,
                     call.argument(0).?.text,
                     call.argument(1).?.unsigned,
                     if (call.option("input")) |value| value.text else null,
                     if (call.option("resize")) |value| value.text else null,
                     call.option("watch") != null,
+                    call.option("drive") != null,
                     writer,
                 ) catch |err| {
                     const message = switch (err) {
@@ -119,6 +127,7 @@ pub fn main(init: std.process.Init) !u8 {
                         error.ChildClosed => "child closed; no change accepted",
                         error.InvalidTerminalSize => "resize requires valid ROWSxCOLS within the server grid budget",
                         error.ControlFailed => "server could not apply the request",
+                        error.DisplayStalled => "display stopped draining the final view",
                         else => @errorName(err),
                     };
                     try reportError(init, "attach", message);
@@ -164,9 +173,11 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, input: ?[]const u8, resize: ?[]const u8, watch: bool, out: *std.Io.Writer) !void {
+fn attach(init: std.process.Init, host: []const u8, port: u64, input: ?[]const u8, resize: ?[]const u8, watch: bool, drive: bool, out: *std.Io.Writer) !void {
     if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
     const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
+    const allocator = init.gpa;
+    if (drive) return Drive.run(init, endpoint);
     if (watch) {
         var stream = try Client.Watch.open(endpoint);
         defer stream.deinit();

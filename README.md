@@ -54,7 +54,7 @@ can read one development snapshot from the printed endpoint:
 
     zig-out/bin/howl-session attach 127.0.0.1 4712
 
-The versioned handshake must finish before any snapshot is sent. Version 5
+The versioned handshake must finish before any snapshot is sent. Version 6
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
@@ -82,7 +82,17 @@ The watch blocks when the VT is unchanged. It acknowledges a frame only after
 printing it, and the server sends only the latest changed view once that
 credit returns. At most one frame is in flight per watcher; a missing
 acknowledgment expires. A final changed view is drained on child exit.
-Watch cannot submit input or resize yet.
+Watch itself cannot submit input or resize. To drive one child interactively
+over the same connection, use:
+
+    howl-session attach 127.0.0.1 4712 --drive
+
+Drive forwards standard input and prints live snapshots. Input receipts and
+display credits are separate, so input can keep moving while the display is
+blocked. The foreground client is line-oriented on a normal terminal; it does
+not change local tty modes. EOF on stdin stops forwarding, not the child.
+Disconnect never replays input. Live resize and terminal-style rendering
+are not part of this cut.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.
