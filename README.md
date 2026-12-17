@@ -54,10 +54,13 @@ can read one development snapshot from the printed endpoint:
 
     zig-out/bin/howl-session attach 127.0.0.1 4712
 
-The versioned handshake must finish before any snapshot is sent. The reply
-contains a new attachment ID, the terminal revision, and one printable ASCII
-row. Attach is read-only and exits after the snapshot. It is not authentication
-and does not grant input or resize rights.
+The versioned handshake must finish before any snapshot is sent. Version 2
+returns a new attachment ID, the terminal revision, geometry, cursor and the
+visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
+length, exact cell count and printable scalars before showing output.
+The server holds one owned frame with a send deadline. Styling and line
+presentation are not encoded yet. Attach is read-only and does not grant
+input or resize rights.
 
 Historical source remains in Git; November's unpublished experiment has a
 separate verified recovery record. See decisionlog.md for prior decisions.

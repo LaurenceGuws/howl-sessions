@@ -4,8 +4,24 @@ const linux = std.os.linux;
 const Tcp = @import("session_tcp");
 const Wire = @import("session_wire");
 
+/// Client-owned frame; release it after use.
+pub const Snapshot = struct {
+    header: Wire.Header,
+    body: []u8,
+
+    /// Releases the frame body allocated by attach.
+    pub fn deinit(self: Snapshot, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+    }
+
+    /// Renders the validated text grid without terminal control sequences.
+    pub fn write(self: Snapshot, out: *std.Io.Writer) !void {
+        try Wire.writeRows(self.header, self.body, out);
+    }
+};
+
 /// Connects, sends the versioned attach request, and reads one bounded snapshot.
-pub fn attach(endpoint: std.Io.net.Ip4Address, timeout_ms: u32) !Wire.Snapshot {
+pub fn attach(allocator: std.mem.Allocator, endpoint: std.Io.net.Ip4Address, timeout_ms: u32) !Snapshot {
     const deadline = try Tcp.Deadline.start(timeout_ms);
     const fd = try Tcp.connect(endpoint);
     defer Tcp.close(fd);
@@ -29,8 +45,18 @@ pub fn attach(endpoint: std.Io.net.Ip4Address, timeout_ms: u32) !Wire.Snapshot {
             else => return error.SendFailed,
         }
     }
-    var frame: Wire.Frame = undefined;
-    var remaining: []u8 = &frame;
+    var bytes: Wire.HeaderBytes = undefined;
+    try readAll(fd, deadline, &bytes);
+    const header = try Wire.Header.decode(&bytes);
+    const body = try allocator.alloc(u8, header.length);
+    errdefer allocator.free(body);
+    try readAll(fd, deadline, body);
+    try Wire.validate(header, body);
+    return .{ .header = header, .body = body };
+}
+
+fn readAll(fd: linux.fd_t, deadline: Tcp.Deadline, output: []u8) !void {
+    var remaining = output;
     while (remaining.len != 0) {
         try wait(fd, linux.POLL.IN, deadline);
         const count = linux.recvfrom(fd, remaining.ptr, remaining.len, 0, null, null);
@@ -43,7 +69,6 @@ pub fn attach(endpoint: std.Io.net.Ip4Address, timeout_ms: u32) !Wire.Snapshot {
             else => return error.ReceiveFailed,
         }
     }
-    return Wire.Snapshot.decode(&frame);
 }
 
 fn wait(fd: linux.fd_t, events: i16, deadline: Tcp.Deadline) !void {

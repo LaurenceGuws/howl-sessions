@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !u8 {
             .help => |scope| try G.writeHelp(scope, writer, try cli.fileStyle(file, init.io, init.environ_map)),
             .version => try writer.print("{s} {s}\n", .{ root.name, build_options.version }),
             .invoke => |call| switch (call.action) {
-                .attach => attach(call.argument(0).?.text, call.argument(1).?.unsigned, writer) catch |err| {
+                .attach => attach(init.gpa, call.argument(0).?.text, call.argument(1).?.unsigned, writer) catch |err| {
                     const message = switch (err) {
                         error.InvalidPort => "port must be 1 through 65535",
                         error.InvalidAddress => "use a numeric IPv4 address",
@@ -131,13 +131,16 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn attach(host: []const u8, port: u64, out: *std.Io.Writer) !void {
+fn attach(allocator: std.mem.Allocator, host: []const u8, port: u64, out: *std.Io.Writer) !void {
     if (port == 0 or port > std.math.maxInt(u16)) return error.InvalidPort;
     const endpoint = std.Io.net.Ip4Address.parse(host, @intCast(port)) catch return error.InvalidAddress;
-    const snapshot = try Client.attach(endpoint, 3000);
-    try out.print("attachment {d} revision {d}\n{s}\n", .{
-        snapshot.attachment, snapshot.revision, std.mem.trimEnd(u8, &snapshot.row, " "),
+    const snapshot = try Client.attach(allocator, endpoint, 3000);
+    defer snapshot.deinit(allocator);
+    const header = snapshot.header;
+    try out.print("attachment {d} revision {d} size {d}x{d} cursor {d},{d} visible={}\n", .{
+        header.attachment, header.revision, header.rows, header.cols, header.cursor_row, header.cursor_col, header.cursor_visible,
     });
+    try snapshot.write(out);
 }
 
 fn reportError(init: std.process.Init, action: []const u8, message: []const u8) !void {

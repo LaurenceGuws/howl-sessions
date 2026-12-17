@@ -26,7 +26,7 @@ pub fn serve(init: std.process.Init, config_path: []const u8, argv: []const []co
     });
     defer terminal.deinit();
 
-    var server = try Server.init(&terminal, config.listen);
+    var server = try Server.init(init.gpa, &terminal, config.listen);
     defer server.deinit();
     try out.print("listening {f}\n", .{server.endpoint()});
     try out.flush();

@@ -31,6 +31,7 @@ pub fn build(b: *std.Build) void {
     const config_tests = b.addTest(.{ .name = "session-config", .root_module = config });
     const tcp = b.createModule(.{ .root_source_file = b.path("src/Tcp.zig"), .target = target, .optimize = optimize });
     const wire = b.createModule(.{ .root_source_file = b.path("src/Wire.zig"), .target = target, .optimize = optimize });
+    const wire_tests = b.addTest(.{ .name = "session-wire", .root_module = wire });
     const server = b.createModule(.{
         .root_source_file = b.path("src/Server.zig"),
         .target = target,
@@ -82,12 +83,14 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the terminal tests and audit owned Zig");
     check.dependOn(&integration.step);
     check.dependOn(&server_tests.step);
+    check.dependOn(&wire_tests.step);
     check.dependOn(&config_tests.step);
     check.dependOn(&audit.step);
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the terminal integration tests");
     tests.dependOn(&b.addRunArtifact(integration).step);
     tests.dependOn(&b.addRunArtifact(server_tests).step);
+    tests.dependOn(&b.addRunArtifact(wire_tests).step);
     tests.dependOn(&b.addRunArtifact(config_tests).step);
     const cli_cases = .{
         .{ &.{}, "completion" },

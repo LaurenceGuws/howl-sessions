@@ -9,16 +9,19 @@ const Config = @import("session_config");
 const Tcp = @import("session_tcp");
 const Wire = @import("session_wire");
 const handshake_ms = 3000;
+const snapshot_ms = 3000;
 
 const Peer = struct {
     fd: linux.fd_t,
     deadline: Tcp.Deadline,
     request: [Wire.attach.len]u8 = undefined,
     received: usize = 0,
-    frame: ?Wire.Frame = null,
+    frame: ?[]u8 = null,
+    attached: bool = false,
     sent: usize = 0,
 };
 
+allocator: std.mem.Allocator,
 terminal: *Terminal,
 wake: Terminal.ChildWake,
 listener: linux.fd_t,
@@ -28,7 +31,7 @@ last_attachment: u64 = 0,
 
 /// Binds an explicit IPv4 address and port for a preexisting terminal.
 /// Port zero asks the OS to choose a free port.
-pub fn init(terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
+pub fn init(allocator: std.mem.Allocator, terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
     const opened = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(opened) != .SUCCESS) return error.SocketFailed;
     const listener: linux.fd_t = @intCast(opened);
@@ -46,7 +49,7 @@ pub fn init(terminal: *Terminal, bind_address: std.Io.net.Ip4Address) !Server {
     var address_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     if (linux.errno(linux.getsockname(listener, socket_address, &address_len)) != .SUCCESS or
         address_len != @sizeOf(linux.sockaddr.in)) return error.AddressFailed;
-    return .{ .terminal = terminal, .wake = try Terminal.ChildWake.open(terminal), .listener = listener, .address = address };
+    return .{ .allocator = allocator, .terminal = terminal, .wake = try Terminal.ChildWake.open(terminal), .listener = listener, .address = address };
 }
 
 /// Releases the sockets and wake source, never the terminal.
@@ -68,7 +71,7 @@ pub fn endpoint(self: *const Server) std.Io.net.Ip4Address {
 /// One bounded readiness turn. Terminal work does not require a socket event.
 pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     var wait_ms = timeout_ms;
-    if (self.peer) |peer| if (peer.frame == null) {
+    if (self.peer) |peer| if (!peer.attached or peer.frame != null) {
         const remaining = try peer.deadline.remaining();
         if (remaining == 0) {
             self.detach();
@@ -85,7 +88,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
     };
     if (self.peer) |peer| fds[3] = .{
         .fd = peer.fd,
-        .events = linux.POLL.IN | (if (peer.frame != null and peer.sent != @sizeOf(Wire.Frame)) @as(i16, linux.POLL.OUT) else 0),
+        .events = linux.POLL.IN | (if (peer.frame != null) @as(i16, linux.POLL.OUT) else 0),
     };
     switch (linux.errno(linux.poll(&fds, fds.len, wait_ms))) {
         .SUCCESS => {},
@@ -98,10 +101,10 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         return error.ShutdownDescriptorFailed;
     try self.wake.service(self.terminal, fds[1].revents);
     try self.terminal.serviceMaster(fds[0].revents);
-    if (self.peer) |peer| if (peer.frame == null and try peer.deadline.remaining() == 0) {
+    if (self.peer) |peer| if ((!peer.attached or peer.frame != null) and try peer.deadline.remaining() == 0) {
         self.detach();
     };
-    self.servicePeer(fds[3].revents);
+    try self.servicePeer(fds[3].revents);
 
     const listening = fds[2].revents;
     if (listening & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
@@ -126,23 +129,53 @@ fn accept(self: *Server) !void {
     self.peer = .{ .fd = fd, .deadline = try Tcp.Deadline.start(handshake_ms) };
 }
 
-fn snapshot(self: *Server) ?Wire.Frame {
-    self.last_attachment = std.math.add(u64, self.last_attachment, 1) catch return null;
+fn snapshot(self: *Server) ![]u8 {
+    const next_id = try std.math.add(u64, self.last_attachment, 1);
     const observation = self.terminal.observation();
     const view = observation.semanticView(0);
-    var row: [Wire.row_bytes]u8 = @splat(' ');
-    for (0..@min(row.len, view.cols)) |index| {
-        const scalar = view.cellAt(0, @intCast(index));
-        row[index] = if (scalar == 0) ' ' else if (scalar >= 32 and scalar <= 126) @intCast(scalar) else '?';
-    }
-    return (Wire.Snapshot{
-        .attachment = self.last_attachment,
+    const count = try Wire.gridCellCount(view.rows, view.cols);
+    var bytes = try std.ArrayList(u8).initCapacity(self.allocator, @sizeOf(Wire.HeaderBytes) + count * 2);
+    errdefer bytes.deinit(self.allocator);
+    try bytes.resize(self.allocator, @sizeOf(Wire.HeaderBytes));
+
+    for (0..view.rows) |row| for (0..view.cols) |col| {
+        const r: u16 = @intCast(row);
+        const c: u16 = @intCast(col);
+        const cell = view.cellInfoAt(r, c);
+        if (cell.x != 0 or cell.y != 0) {
+            try bytes.append(self.allocator, 255);
+        } else if (cell.codepoint == 0) {
+            try bytes.append(self.allocator, 0);
+        } else {
+            var scalars: [24]u21 = undefined;
+            var encoded: [Wire.max_cluster_bytes]u8 = undefined;
+            var size: usize = 0;
+            for (view.cellScalarsAt(r, c, &scalars)) |point| {
+                const scalar = if (Wire.safeScalar(point)) point else 0xfffd;
+                size += std.unicode.utf8Encode(scalar, encoded[size..]) catch
+                    try std.unicode.utf8Encode(0xfffd, encoded[size..]);
+            }
+            try bytes.append(self.allocator, @intCast(size));
+            try bytes.appendSlice(self.allocator, encoded[0..size]);
+        }
+    };
+    const header: Wire.Header = .{
+        .attachment = next_id,
         .revision = observation.semanticSequence(),
-        .row = row,
-    }).encode();
+        .rows = view.rows,
+        .cols = view.cols,
+        .cursor_row = view.cursor_row,
+        .cursor_col = view.cursor_col,
+        .cursor_visible = view.cursor_visible,
+        .length = @intCast(bytes.items.len - @sizeOf(Wire.HeaderBytes)),
+    };
+    bytes.items[0..@sizeOf(Wire.HeaderBytes)].* = header.encode();
+    const frame = try bytes.toOwnedSlice(self.allocator);
+    self.last_attachment = next_id;
+    return frame;
 }
 
-fn servicePeer(self: *Server, ready: i16) void {
+fn servicePeer(self: *Server, ready: i16) !void {
     const peer = if (self.peer) |*peer| peer else return;
     if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) {
         self.detach();
@@ -150,7 +183,7 @@ fn servicePeer(self: *Server, ready: i16) void {
     }
     if (ready & linux.POLL.IN != 0) {
         var unexpected: [1]u8 = undefined;
-        const awaiting = peer.frame == null;
+        const awaiting = !peer.attached;
         const buffer = if (awaiting) peer.request[peer.received..] else &unexpected;
         const received = linux.recvfrom(peer.fd, buffer.ptr, buffer.len, 0, null, null);
         switch (linux.errno(received)) {
@@ -166,10 +199,12 @@ fn servicePeer(self: *Server, ready: i16) void {
                     return;
                 }
                 if (peer.received == Wire.attach.len) {
-                    peer.frame = self.snapshot() orelse {
+                    peer.deadline = try Tcp.Deadline.start(snapshot_ms);
+                    peer.frame = self.snapshot() catch {
                         self.detach();
                         return;
                     };
+                    peer.attached = true;
                 }
             },
             else => {
@@ -179,13 +214,17 @@ fn servicePeer(self: *Server, ready: i16) void {
         }
     }
     if (ready & linux.POLL.OUT == 0) return;
-    const frame = if (peer.frame) |*frame| frame else return;
+    const frame = peer.frame orelse return;
     if (peer.sent == frame.len) return;
     const remaining = frame[peer.sent..];
     const sent = linux.sendto(peer.fd, remaining.ptr, remaining.len, linux.MSG.NOSIGNAL, null, 0);
     switch (linux.errno(sent)) {
         .SUCCESS => if (sent != 0) {
             peer.sent += sent;
+            if (peer.sent == frame.len) {
+                self.allocator.free(frame);
+                peer.frame = null;
+            }
         } else self.detach(),
         .AGAIN, .INTR => {},
         else => self.detach(),
@@ -193,7 +232,10 @@ fn servicePeer(self: *Server, ready: i16) void {
 }
 
 fn detach(self: *Server) void {
-    if (self.peer) |peer| Tcp.close(peer.fd);
+    if (self.peer) |peer| {
+        if (peer.frame) |frame| self.allocator.free(frame);
+        Tcp.close(peer.fd);
+    }
     self.peer = null;
 }
 
@@ -216,12 +258,12 @@ test "loopback reconnect observes the same child after canonical progress while 
         .environment = .empty,
         .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
         .rows = 3,
-        .cols = Wire.row_bytes,
+        .cols = 32,
     });
     defer terminal.deinit();
 
     const config = try Config.parse("return {listen={host='127.0.0.1',port=0}}");
-    var loop = try Server.init(&terminal, config.listen);
+    var loop = try Server.init(std.testing.allocator, &terminal, config.listen);
     defer loop.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, std.mem.asBytes(&loop.address.addr));
 
@@ -230,7 +272,7 @@ test "loopback reconnect observes the same child after canonical progress while 
         const invalid = try Tcp.connect(loop.endpoint());
         defer Tcp.close(invalid);
         try stepTest(&loop);
-        try sendTest(invalid, &.{ 'H', 'S', 2, 1 });
+        try sendTest(invalid, &.{ 'H', 'S', 3, 1 });
         try stepTest(&loop);
         try std.testing.expect(loop.peer == null);
     }
@@ -283,19 +325,39 @@ fn sendTest(fd: linux.fd_t, request: []const u8) !void {
     try std.testing.expectEqual(request.len, linux.sendto(fd, request.ptr, request.len, linux.MSG.NOSIGNAL, null, 0));
 }
 
-fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !Wire.Snapshot {
-    var frame: Wire.Frame = undefined;
+const TestSnapshot = struct { attachment: u64, revision: u64, row: [32]u8 };
+
+fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !TestSnapshot {
+    var bytes: Wire.HeaderBytes = undefined;
+    try receiveTest(loop, fd, &bytes);
+    const header = try Wire.Header.decode(&bytes);
+    try std.testing.expectEqual(@as(u16, 3), header.rows);
+    try std.testing.expectEqual(@as(u16, 32), header.cols);
+    const allocator = std.testing.allocator;
+    const body = try allocator.alloc(u8, header.length);
+    defer allocator.free(body);
+    try receiveTest(loop, fd, body);
+    try Wire.validate(header, body);
+    var cells: Wire.Cells = .{ .remaining = body };
+    var row: [32]u8 = @splat(' ');
+    for (&row) |*byte| switch (try cells.next()) {
+        .text => |text| byte.* = text[0],
+        .blank, .continuation => {},
+    };
+    return .{ .attachment = header.attachment, .revision = header.revision, .row = row };
+}
+
+fn receiveTest(loop: *Server, fd: linux.fd_t, output: []u8) !void {
     var received: usize = 0;
-    for (0..120) |_| {
-        // A receiver must not depend on the sender's write boundaries.
-        const bytes = frame[received..][0..@min(3, frame.len - received)];
+    for (0..1024) |_| {
+        const bytes = output[received..][0..@min(3, output.len - received)];
         const n = linux.recvfrom(fd, bytes.ptr, bytes.len, 0, null, null);
         switch (linux.errno(n)) {
             .AGAIN, .INTR => try stepTest(loop),
             .SUCCESS => {
                 if (n == 0) return error.UnexpectedPeerEof;
                 received += n;
-                if (received == frame.len) return Wire.Snapshot.decode(&frame);
+                if (received == output.len) return;
             },
             else => return error.ReceiveFailed,
         }
@@ -313,7 +375,7 @@ fn waitForRow(loop: *Server, prefix: []const u8) !void {
                 break;
             }
         }
-        if (match) for (prefix.len..Wire.row_bytes) |index| {
+        if (match) for (prefix.len..32) |index| {
             if (view.cellAt(0, @intCast(index)) == ';') return;
         };
         try stepTest(loop);
