@@ -6,6 +6,7 @@
     .dependencies = .{
         .server = .{ .path = "server" },
         .cli = .{ .path = "cli" },
+        .tui = .{ .path = "tui" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", ".zigversion", ".zig-audit.json", "README.md", "AGENTS.md", "decisionlog.md", "smoke.sh", "server", "cli" },
+    .paths = .{ "build.zig", "build.zig.zon", ".zigversion", ".zig-audit.json", "README.md", "AGENTS.md", "decisionlog.md", "smoke.sh", "server", "cli", "tui" },
 }

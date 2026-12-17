@@ -91,7 +91,28 @@ explicitly. This is not raw PTY logging or persistence.
 
 Wire version 8 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
-available to downstream transport clients, but the CLI does not expose them.
+available to downstream transport clients, but the one-shot **hs** does not
+expose them.
+
+## Interactive Linux host
+
+Start the foreground server and create a terminal from a shell:
+
+    ./zig-out/bin/howl-session-server
+    # In a second local terminal:
+    ./zig-out/bin/hs new work
+    ./zig-out/bin/hs term new -s work
+    ./zig-out/bin/hs-tui
+
+Choose a number from the list, or use **hs-tui -s work -t 1** to skip the
+picker. Type normally and resize your local window. Press **Ctrl+]**, then
+**d**, to detach without ending the shell. Press **Ctrl+]** twice to send
+one literal Ctrl+]. To return, select the same session and terminal again.
+
+This first host uses the local account-private Unix socket and a foreground
+TTY. It renders the current text grid and cursor in a local alternate screen,
+not full terminal styling, images, or a scrollback UI. The underlying terminal
+outlives the host. Howl App and the **hs** automation CLI stay independent.
 
 ## Local input plans
 
@@ -262,7 +283,7 @@ rename API. A startup label applies to the first terminal only.
 - The top-level build stages both owner artifacts and runs their checks,
   repository audit, and private Unix, owned route, and two-terminal lifecycle smoke tests.
 
-Run **zig build check test** at the checkout root or either build root.
+Run **zig build check test** at the checkout root or an individual build root.
 The CLI build reads the server-owned client source from the same checkout. Run
 **zig build install** at the top level to stage both executables in
 **zig-out/bin/**, or at a build root to stage just its executable.

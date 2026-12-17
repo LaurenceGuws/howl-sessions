@@ -390,3 +390,12 @@ the VT's bounded retention. Preserve UTF-8 and visual row order without
 emitting terminal controls. Bound both row count and reply bytes, hold no
 controller slot, and limit history reads to the account-private Unix
 listener. Do not read the alternate bank or imply durable recording.
+
+## Give the interactive host its own executable
+
+Use an independent Linux TUI to exercise the existing duplex path before
+designing a richer host. The picker consumes typed inventory, not CLI text.
+Use the same terminal IDs, one controller, resize receipts, and explicit
+detach; a new attachment observes the same PTY. The automation CLI remains
+one-shot. Start with local text and cursor rendering, no style-wire change,
+and no dependency from Howl App to Sessions.

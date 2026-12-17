@@ -1,0 +1,145 @@
+"""Exercise the two real PTYs without touching any existing session."""
+import errno
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+def win_size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+class Host:
+    def __init__(self, binary, env, *args):
+        self.master, self.slave = os.openpty()
+        win_size(self.slave, 26, 90)
+        self.saved = termios.tcgetattr(self.slave)
+        self.output = bytearray()
+        try:
+            self.process = subprocess.Popen(
+                [binary, *args], env=env, stdin=self.slave,
+                stdout=self.slave, stderr=self.slave, preexec_fn=self.child_tty,
+            )
+        except BaseException:
+            os.close(self.master)
+            os.close(self.slave)
+            raise
+
+    def child_tty(self):
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=3)
+        os.close(self.master)
+        os.close(self.slave)
+
+    def send(self, data):
+        assert os.write(self.master, data) == len(data)
+
+    def expect(self, pattern, start=0):
+        deadline = time.monotonic() + 6
+        while True:
+            match = pattern.search(self.output, start) if isinstance(pattern, re.Pattern) else None
+            if match:
+                return match
+            if isinstance(pattern, bytes) and self.output.find(pattern, start) >= 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
+                break
+            try:
+                chunk = os.read(self.master, 8192)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            self.output.extend(chunk)
+            assert len(self.output) < 1024 * 1024
+        raise AssertionError(f"missing {pattern!r}; tail={bytes(self.output[-512:])!r}")
+
+    def leave(self, expected_status):
+        self.expect(b"\x1b[?1049l")
+        assert self.process.wait(timeout=5) == expected_status
+        assert termios.tcgetattr(self.slave) == self.saved
+
+
+def main(server, hs, tui):
+    Path(".zig-cache").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
+        env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color")
+        sock = Path(private) / "howl-sessions" / ".server.sock"
+        with subprocess.Popen(
+            [server, "--terminals", "0", "--", "/usr/bin/bash", "--noprofile", "--norc", "-i"],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as service:
+            try:
+                deadline = time.monotonic() + 5
+                while not sock.exists() and service.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert sock.is_socket()
+                def run(*args):
+                    return subprocess.check_output([hs, *args], env=env, timeout=5)
+                for name in ("first", "work"):
+                    assert run("new", name).strip() == name.encode()
+                    assert run("term", "new", "-s", name).strip() == b"1"
+                pid_pattern = re.compile(rb"LOCAL_HOST_PID=([0-9]+)")
+                with Host(tui, env) as host:
+                    host.expect(b"1. first/1")
+                    host.expect(b"2. work/1")
+                    host.expect(b"Choose a terminal number")
+                    host.send(b"2\n")
+                    host.expect(b"\x1b[?1049h")
+                    host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
+                    pid = host.expect(pid_pattern).group(1)
+                    host.expect(b"26 90")
+                    win_size(host.slave, 30, 100)
+                    host.process.send_signal(signal.SIGWINCH)
+                    host.send(b"stty size\n")
+                    host.expect(b"30 100")
+                    host.send(b"\x1d")
+                    host.send(b"d")
+                    host.leave(0)
+                idle = run("show", "-s", "first", "-t", "1")
+                assert b"LOCAL_HOST_PID=" not in idle
+                with Host(tui, env, "-s", "work", "-t", "1") as host:
+                    host.expect(b"\x1b[?1049h")
+                    host.expect(b"LOCAL_HOST_PID=" + pid)
+                    cursor = len(host.output)
+                    host.send(b"printf 'REJOINED_%s=%s\\n' PID \"$$\"\n")
+                    host.expect(b"REJOINED_PID=" + pid, start=cursor)
+                    host.process.send_signal(signal.SIGTERM)
+                    host.leave(130)
+                assert service.poll() is None
+                assert b"REJOINED_PID=" + pid in run("show", "-s", "work", "-t", "1")
+                assert b"stop accepted" in run("stop")
+                assert service.wait(timeout=5) == 0
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                    try:
+                        service.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        service.kill()
+                        service.wait(timeout=3)
+    print("hs-tui: picker, scoped input, real SIGWINCH, detach/rejoin, and TTY restoration passed")
+
+
+if __name__ == "__main__":
+    main(*(str(Path(x).resolve()) for x in sys.argv[1:]))
