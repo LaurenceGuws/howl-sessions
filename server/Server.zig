@@ -9,13 +9,20 @@ const Config = @import("session_config");
 const Tcp = @import("session_tcp");
 const Wire = @import("session_wire");
 const turn_ms = 3000;
+const hello_capacity = 4;
+const Hello = struct {
+    fd: linux.fd_t,
+    deadline: Tcp.Deadline,
+    bytes: [Wire.attach.len]u8 = undefined,
+    received: usize = 0,
+};
 const DriveRead = enum { tag, seen, input_header, input_body };
-const Phase = enum { hello, snapshot, request_header, request_body, result, watch_ack, watch_idle };
+const Phase = enum { snapshot, request_header, request_body, result, watch_ack, watch_idle };
 
 const Peer = struct {
     fd: linux.fd_t,
     deadline: Tcp.Deadline,
-    phase: Phase = .hello,
+    phase: Phase = .snapshot,
     header: [@max(@sizeOf(Wire.RequestBytes), @sizeOf(Wire.SeenBytes))]u8 = undefined,
     body: [Wire.max_input_bytes]u8 = undefined,
     length: usize = 0,
@@ -44,6 +51,7 @@ terminal: *Terminal,
 wake: Terminal.ChildWake,
 listener: linux.fd_t,
 address: linux.sockaddr.in,
+hellos: [hello_capacity]?Hello = @splat(null),
 peer: ?Peer = null,
 last_attachment: u64 = 0,
 
@@ -63,7 +71,7 @@ pub fn init(allocator: std.mem.Allocator, terminal: *Terminal, bind_address: std
     const socket_address: *linux.sockaddr = @ptrCast(&address);
     if (linux.errno(linux.bind(listener, socket_address, @sizeOf(linux.sockaddr.in))) != .SUCCESS)
         return error.BindFailed;
-    if (linux.errno(linux.listen(listener, 1)) != .SUCCESS) return error.ListenFailed;
+    if (linux.errno(linux.listen(listener, hello_capacity)) != .SUCCESS) return error.ListenFailed;
     var address_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     if (linux.errno(linux.getsockname(listener, socket_address, &address_len)) != .SUCCESS or
         address_len != @sizeOf(linux.sockaddr.in)) return error.AddressFailed;
@@ -73,6 +81,7 @@ pub fn init(allocator: std.mem.Allocator, terminal: *Terminal, bind_address: std
 /// Releases the sockets and wake source, never the terminal.
 pub fn deinit(self: *Server) void {
     self.detach();
+    for (&self.hellos) |*slot| closeHello(slot);
     Tcp.close(self.listener);
     self.wake.deinit();
     self.* = undefined;
@@ -112,10 +121,21 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         .{ .fd = self.listener, .events = linux.POLL.IN },
         .{ .fd = -1, .events = 0 },
         .{ .fd = shutdown_fd orelse -1, .events = linux.POLL.IN },
-    };
+    } ++ @as([hello_capacity]linux.pollfd, @splat(.{ .fd = -1, .events = 0 }));
+    const hello_fds = fds[5..];
+    for (&self.hellos, hello_fds) |*slot, *observed| {
+        const hello = slot.* orelse continue;
+        const limit = try hello.deadline.remaining();
+        if (limit == 0) {
+            closeHello(slot);
+            continue;
+        }
+        wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
+        observed.* = .{ .fd = hello.fd, .events = linux.POLL.IN };
+    }
     if (self.peer) |peer| {
         const frame_writable = peer.phase == .snapshot or peer.phase == .result;
-        const readable = if (peer.drive and peer.phase != .hello) !peer.drive_receipt else !frame_writable;
+        const readable = if (peer.drive) !peer.drive_receipt else !frame_writable;
         const writable = frame_writable or peer.drive_receipt;
         fds[3] = .{
             .fd = peer.fd,
@@ -138,6 +158,7 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
         self.detach();
     };
     try self.servicePeer(fds[3].revents);
+    for (&self.hellos, hello_fds) |*slot, observed| try self.serviceHello(slot, observed.revents);
 
     const listening = fds[2].revents;
     if (listening & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0)
@@ -165,12 +186,67 @@ fn accept(self: *Server) !void {
         else => return error.AcceptFailed,
     }
     const fd: linux.fd_t = @intCast(result);
-    if (self.peer != null) {
-        Tcp.close(fd);
+    errdefer Tcp.close(fd);
+    if (self.peer == null) {
+        for (&self.hellos) |*slot| {
+            if (slot.* != null) continue;
+            slot.* = .{ .fd = fd, .deadline = try Tcp.Deadline.start(turn_ms) };
+            return;
+        }
+    }
+    Tcp.close(fd);
+}
+
+fn closeHello(slot: *?Hello) void {
+    const hello = slot.* orelse return;
+    slot.* = null;
+    Tcp.close(hello.fd);
+}
+
+fn serviceHello(self: *Server, slot: *?Hello, ready: i16) !void {
+    const hello = if (slot.*) |*pending| pending else return;
+    if (ready & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0 or
+        try hello.deadline.remaining() == 0)
+    {
+        closeHello(slot);
         return;
     }
-    errdefer Tcp.close(fd);
-    self.peer = .{ .fd = fd, .deadline = try Tcp.Deadline.start(turn_ms) };
+    if (ready & linux.POLL.IN == 0) return;
+
+    const suffix = hello.bytes[hello.received..];
+    const count = linux.recvfrom(hello.fd, suffix.ptr, suffix.len, 0, null, null);
+    switch (linux.errno(count)) {
+        .AGAIN, .INTR => return,
+        .SUCCESS => if (count == 0) {
+            closeHello(slot);
+            return;
+        },
+        else => {
+            closeHello(slot);
+            return;
+        },
+    }
+    hello.received += count;
+    const prefix = hello.bytes[0..hello.received];
+    const attach = std.mem.startsWith(u8, &Wire.attach, prefix);
+    const watch = std.mem.startsWith(u8, &Wire.watch, prefix);
+    const drive = std.mem.startsWith(u8, &Wire.drive, prefix);
+    if (!attach and !watch and !drive) {
+        closeHello(slot);
+        return;
+    }
+    if (hello.received != hello.bytes.len) return;
+
+    const attachment = std.math.add(u64, self.last_attachment, 1) catch {
+        closeHello(slot);
+        return;
+    };
+    std.debug.assert(self.peer == null);
+    self.peer = .{ .fd = hello.fd, .deadline = hello.deadline, .attachment = attachment, .watch = watch or drive, .drive = drive };
+    self.last_attachment = attachment;
+    slot.* = null; // The active peer now owns this descriptor.
+    for (&self.hellos) |*other| closeHello(other);
+    try self.queueSnapshot(&self.peer.?);
 }
 
 fn snapshot(self: *Server, attachment: u64) ![]u8 {
@@ -232,7 +308,7 @@ fn servicePeer(self: *Server, ready: i16) !void {
         self.detach();
         return;
     }
-    if (peer.drive and peer.phase != .hello) {
+    if (peer.drive) {
         if (ready & linux.POLL.IN != 0 and !peer.drive_receipt) try self.readDrive(peer);
         const current = if (self.peer) |*present| present else return;
         if (ready & linux.POLL.OUT != 0) {
@@ -247,13 +323,12 @@ fn servicePeer(self: *Server, ready: i16) !void {
     }
     switch (peer.phase) {
         .snapshot, .result => if (ready & linux.POLL.OUT != 0) try self.writePeer(peer),
-        .hello, .request_header, .request_body, .watch_ack, .watch_idle => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
+        .request_header, .request_body, .watch_ack, .watch_idle => if (ready & linux.POLL.IN != 0) try self.readPeer(peer),
     }
 }
 
 fn readPeer(self: *Server, peer: *Peer) !void {
     const buffer: []u8 = switch (peer.phase) {
-        .hello => peer.header[0..Wire.attach.len],
         .request_header => peer.header[0..@sizeOf(Wire.RequestBytes)],
         .watch_ack => peer.header[0..@sizeOf(Wire.SeenBytes)],
         .watch_idle => peer.header[0..1],
@@ -274,26 +349,9 @@ fn readPeer(self: *Server, peer: *Peer) !void {
         },
     }
     peer.received += count;
-    if (peer.phase == .hello and !std.mem.eql(u8, buffer[0..peer.received], Wire.attach[0..peer.received]) and
-        !std.mem.eql(u8, buffer[0..peer.received], Wire.watch[0..peer.received]) and
-        !std.mem.eql(u8, buffer[0..peer.received], Wire.drive[0..peer.received]))
-    {
-        self.detach();
-        return;
-    }
     if (peer.received != buffer.len) return;
     peer.received = 0;
     switch (peer.phase) {
-        .hello => {
-            self.last_attachment = std.math.add(u64, self.last_attachment, 1) catch {
-                self.detach();
-                return;
-            };
-            peer.attachment = self.last_attachment;
-            peer.drive = std.mem.eql(u8, buffer, &Wire.drive);
-            peer.watch = peer.drive or std.mem.eql(u8, buffer, &Wire.watch);
-            try self.queueSnapshot(peer);
-        },
         .watch_ack => {
             const seen: Wire.Seen = .{ .attachment = peer.attachment, .revision = peer.revision };
             if (!seen.matches(peer.header[0..@sizeOf(Wire.SeenBytes)])) {
@@ -518,7 +576,8 @@ test "loopback reconnect observes the same child after canonical progress while 
         try stepTest(&loop);
         try sendTest(first, Wire.attach[0..2]);
         try stepTest(&loop);
-        try std.testing.expect(loop.peer.?.frame == null);
+        try std.testing.expect(loop.peer == null);
+        try std.testing.expectEqual(@as(usize, 2), loop.hellos[0].?.received);
         try sendTest(first, Wire.attach[2..]);
         const snap = try receiveSnapshot(&loop, first);
         const incomplete = (Wire.Request{ .kind = .input, .attachment = snap.attachment, .length = 6 }).encode();
@@ -573,6 +632,71 @@ test "loopback reconnect observes the same child after canonical progress while 
     }
     try std.testing.expect(terminal.output_closed);
     try std.testing.expectEqual(@as(?Terminal.ChildExit, .{ .code = 7 }), terminal.child_exit);
+}
+
+test "empty connects cannot claim the attachment; hello slots are bounded and expire" {
+    var terminal: Terminal = undefined;
+    try terminal.start(std.testing.allocator, .{
+        .executable = "/usr/bin/bash",
+        .arguments = &.{ "--noprofile", "--norc", "-c", "IFS= read -r unused" },
+        .environment = .empty,
+        .terminal_environment = .{ .term = "xterm-256color", .colorterm = null },
+        .rows = 3,
+        .cols = 32,
+    });
+    defer terminal.deinit();
+    var server = try Server.init(std.testing.allocator, &terminal, .loopback(0));
+    defer server.deinit();
+
+    var empty: [hello_capacity]linux.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (empty[0..opened]) |fd| Tcp.close(fd);
+    for (&empty, 0..) |*fd, index| {
+        fd.* = try Tcp.connect(server.endpoint());
+        opened += 1;
+        try stepTest(&server);
+        try std.testing.expect(server.hellos[index] != null);
+    }
+    try std.testing.expect(server.peer == null);
+    try std.testing.expectEqual(@as(u64, 0), server.last_attachment);
+
+    const overflow = try Tcp.connect(server.endpoint());
+    defer Tcp.close(overflow);
+    try stepTest(&server);
+    try expectClosedTest(overflow);
+
+    // Move only this candidate's clock to expiry, without sleeping. The
+    // others are still connected when the next candidate sends its hello.
+    server.hellos[0].?.deadline = .{ .ns = 0 };
+    try stepTest(&server);
+    try expectClosedTest(empty[0]);
+    try std.testing.expect(server.hellos[1] != null);
+
+    const watcher = try Tcp.connect(server.endpoint());
+    defer Tcp.close(watcher);
+    try stepTest(&server);
+    try sendTest(watcher, Wire.watch[0..2]);
+    try stepTest(&server);
+    try std.testing.expectEqual(@as(usize, 2), server.hellos[0].?.received);
+    try std.testing.expect(server.peer == null);
+    try sendTest(watcher, Wire.watch[2..]);
+    const first = try receiveWatchHeader(&server, watcher);
+    try std.testing.expectEqual(@as(u64, 1), first.attachment);
+
+    for (empty[1..], server.hellos[1..]) |fd, slot| {
+        try std.testing.expect(slot == null);
+        try expectClosedTest(fd);
+    }
+    const contender = try Tcp.connect(server.endpoint());
+    defer Tcp.close(contender);
+    try stepTest(&server);
+    try expectClosedTest(contender);
+    try std.testing.expectEqual(first.attachment, server.peer.?.attachment);
+}
+
+fn expectClosedTest(fd: linux.fd_t) !void {
+    var unexpected: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.recvfrom(fd, &unexpected, unexpected.len, 0, null, null));
 }
 
 test "watch holds one frame while the terminal advances and then sends the latest cut" {

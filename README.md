@@ -58,6 +58,9 @@ The versioned handshake must finish before any snapshot is sent. Version 6
 returns a new attachment ID, the terminal revision, geometry, cursor and the
 visible UTF-8 text grid, capped at 4,096 cells. The receiver checks the frame
 length, exact cell count and printable scalars before showing output.
+Up to four pending TCP sockets may finish a hello, each with a three-second
+deadline. A complete valid hello claims the single attachment and closes
+the other pending sockets. A TCP connect alone never claims it.
 The server holds one owned frame with a send deadline. Styling and line
 presentation are not encoded yet. Plain attach is read-only. Use an optional
 literal input chunk to queue one request on the same attachment:
