@@ -421,3 +421,11 @@ A headless Sessions server does not own the local clipboard. Ignore OSC 52
 writes and return an empty response for OSC 52 queries. Refuse Kitty
 clipboard requests through VT's typed refusal, without forwarding requests,
 accessing a clipboard provider, or changing the Sessions wire.
+
+## Treat window requests as virtual-terminal operations
+
+Answer CSI 19 t from the terminal's canonical rows/columns, not a physical
+monitor or guessed client geometry. Decline queries for desktop window
+state, position, and icon title. Ignore requests to mutate the desktop
+window or PTY size; attached client resize admission remains authoritative.
+No Sessions wire change or desktop capabilities are added.

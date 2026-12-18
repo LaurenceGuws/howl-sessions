@@ -81,6 +81,15 @@ class Host:
         assert termios.tcgetattr(self.slave) == self.saved
 
 
+def expect_screen_cells(host, rows, cols):
+    start = len(host.output)
+    host.send(
+        b"stty raw -echo; printf '\\033[19t'; ok=1; IFS=';' read -r -d t -t 3 tag row col || ok=0; "
+        b"stty sane; if [[ $ok == 1 && $tag == $'\\033[9' ]]; then printf 'SCREEN_%s=%s;%s\\n' CELLS \"$row\" \"$col\"; fi\n"
+    )
+    host.expect(f"SCREEN_CELLS={rows};{cols}".encode(), start=start)
+
+
 def main(server, hs, tui, nvim=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
@@ -102,6 +111,12 @@ def main(server, hs, tui, nvim=None):
                     assert run("new", name).strip() == name.encode()
                     assert run("term", "new", "-s", name).strip() == b"1"
                 pid_pattern = re.compile(rb"LOCAL_HOST_PID=([0-9]+)")
+                with Host(tui, env, "-s", "first", "-t", "1") as host:
+                    host.expect(b"\x1b[?1049h")
+                    host.send(b"printf 'SIBLING_%s=%s\\n' PID \"$$\"\n")
+                    sibling = host.expect(re.compile(rb"SIBLING_PID=([0-9]+)")).group(1)
+                    host.send(b"\x1dd")
+                    host.leave(0)
                 with Host(tui, env) as host:
                     host.expect(b"1. first/1")
                     host.expect(b"2. work/1")
@@ -111,6 +126,7 @@ def main(server, hs, tui, nvim=None):
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
                     pid = host.expect(pid_pattern).group(1)
                     host.expect(b"26 90")
+                    expect_screen_cells(host, 26, 90)
                     host.send(b"bind 'set bell-style audible'; printf 'READLINE_%s\\n' READY\n")
                     host.expect(b"READLINE_READY")
                     host.send(b"\x7f" * 40)
@@ -122,6 +138,7 @@ def main(server, hs, tui, nvim=None):
                     host.process.send_signal(signal.SIGWINCH)
                     host.send(b"stty size\n")
                     host.expect(b"30 100")
+                    expect_screen_cells(host, 30, 100)
                     host.send(b"\x1d")
                     host.send(b"d")
                     host.leave(0)
@@ -170,6 +187,12 @@ def main(server, hs, tui, nvim=None):
                         host.send(b"\x1dd")
                         host.leave(0)
                     print("hs-tui: real Neovim styling, resize, unsaved buffer, and OSC 52 yank/paste passed")
+                with Host(tui, env, "-s", "first", "-t", "1") as host:
+                    host.expect(b"SIBLING_PID=" + sibling)
+                    host.send(b"printf 'SAME_SIBLING_%s=%s\\n' PID \"$$\"\n")
+                    host.expect(b"SAME_SIBLING_PID=" + sibling)
+                    host.send(b"\x1dd")
+                    host.leave(0)
                 assert b"stop accepted" in run("stop")
                 assert service.wait(timeout=5) == 0
             finally:
@@ -180,7 +203,7 @@ def main(server, hs, tui, nvim=None):
                     except subprocess.TimeoutExpired:
                         service.kill()
                         service.wait(timeout=3)
-    print("hs-tui: picker, scoped input, Readline bells, styled blanks, real SIGWINCH, detach/rejoin, and TTY restoration passed")
+    print("hs-tui: picker, scoped input, Readline bells, geometry queries, sibling survival, real SIGWINCH, detach/rejoin, and TTY restoration passed")
 
 
 if __name__ == "__main__":

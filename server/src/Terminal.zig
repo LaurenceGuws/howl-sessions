@@ -354,6 +354,7 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
             switch (head) {
                 // This host has no bell UI. A bell has no PTY reply.
                 .bell => |bell| try self.emulator.consumeConsequence(bell.id),
+                .container => |request| try self.handleContainer(request),
                 .clipboard => |request| switch (request.protocol) {
                     // No host clipboard is attached. Drop writes and answer
                     // reads without exposing any local clipboard content.
@@ -375,6 +376,24 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
         }
         if (self.write_closed) try self.retireUndeliverableReplies();
         remaining = remaining[progress.consumed..];
+    }
+}
+
+fn handleContainer(self: *Terminal, occurrence: vt.Terminal.ContainerOccurrence) !void {
+    const id = occurrence.generation;
+    switch (occurrence.request) {
+        .report_screen_cells => {
+            // Sessions has one virtual screen per terminal, not a desktop window.
+            const view = self.emulator.semanticView(0);
+            self.emulator.replyContainer(id, .{ .screen_cells = .{ .rows = view.rows, .cols = view.cols } }) catch |err| switch (err) {
+                // A child that will not read replies cannot grow the queue.
+                error.ReplyLimit => try self.emulator.declineContainerQuery(id),
+                else => return err,
+            };
+        },
+        .report_state, .report_position, .report_icon_title => try self.emulator.declineContainerQuery(id),
+        // Child output cannot resize a PTY or manipulate an attached window.
+        .deiconify, .iconify, .move, .resize_pixels, .raise, .lower, .resize_rows, .resize_columns, .resize_cells => try self.emulator.consumeConsequence(id),
     }
 }
 
@@ -432,6 +451,23 @@ test "clipboard writes never reach a host and reads return no data" {
     try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
     try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
     try expectRow(&terminal, 0, "after-clipboard");
+}
+
+test "window geometry reports the terminal grid and declines desktop requests" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal,
+        \\set -eu
+        \\/usr/bin/stty raw -echo
+        \\printf '\033[11t\033[13t\033[20t\033[8;9;40t\033[3;24;50t\033[19t\033[5n'
+        \\reply=$(/usr/bin/dd bs=1 count=13 status=none)
+        \\[[ $reply == $'\033[9;3;32t\033[0n' ]] || exit 93
+        \\[[ $(/usr/bin/stty size) == '3 32' ]] || exit 94
+        \\printf 'after-window-requests'
+    );
+    defer terminal.deinit();
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
+    try expectRow(&terminal, 0, "after-window-requests");
 }
 
 test "a real child receives older reply, local input and newer reply in order at its new size" {
