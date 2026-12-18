@@ -60,8 +60,8 @@ output=$("$cli" attach --drive 2>&1) || status=$?
 [[ $status == 2 && $output == *"unknown command"* ]]
 
 status=0
-output=$("$cli" session ls 2>&1) || status=$?
-[[ $status == 2 && $output == *"unknown command"* ]]
+output=$("$cli" ls -s work 2>&1) || status=$?
+[[ $status == 2 && $output == *"unknown option"* ]]
 status=0
 output=$("$cli" term new 2>&1) || status=$?
 [[ $status == 2 && $output == *"--session"* ]]
@@ -74,9 +74,9 @@ wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 status=0
 output=$("$server" -- /path/must-not-start 2>&1) || status=$?
 [[ $status == 1 && $output == *"pathname already exists"* ]]
-[[ $("$cli" ls) == default ]]
-[[ $("$cli" new work) == work ]]
-[[ -z $("$cli" ls -s work) ]]
+[[ $("$cli" ls) == default && $("$cli" session ls) == default ]]
+[[ $("$cli" session new work) == work ]]
+[[ -z $("$cli" term ls -s work) ]]
 [[ $("$cli" term new -s work) == 1 ]]
 local_view=$(expect_view ready -s default -t 1)
 work_view=$(expect_view ready -s work -t 1)
@@ -98,22 +98,22 @@ status=0
 output=$("$cli" show -s absent -t 1 2>&1) || status=$?
 [[ $status == 1 && $output == *"not found in the selected session"* ]]
 [[ $("$cli" term rename -s work -t 1 Review) == 1 ]]
-[[ $("$cli" ls -s work) == *'1  1 · Review'* ]]
-[[ $("$cli" rename work studio) == studio ]]
+[[ $("$cli" term ls -s work) == *'1  1 · Review'* ]]
+[[ $("$cli" session rename work studio) == studio ]]
 expect_view "$work_pid value=only-work" -s studio -t 1 >/dev/null
 status=0
 output=$("$cli" rm studio 2>&1) || status=$?
 [[ $status == 1 && $output == *"still has terminals"* ]]
 [[ $("$cli" term rm -s studio -t 1) == 1 ]]
-[[ $("$cli" ls -s studio) == *'2  1 · local title'* || $("$cli" ls -s studio) == *'2  term1'* ]]
+[[ $("$cli" term ls -s studio) == *'2  1 · local title'* || $("$cli" term ls -s studio) == *'2  term1'* ]]
 status=0
 output=$("$cli" show -s studio -t 1 2>&1) || status=$?
 [[ $status == 1 && $output == *"not found in the selected session"* ]]
 [[ $("$cli" term new -s studio) == 3 ]]
 [[ $("$cli" term rm -s studio -t 2) == 2 ]]
 [[ $("$cli" term rm -s studio -t 3) == 3 ]]
-[[ $("$cli" rm studio) == studio ]]
-[[ $("$cli" ls) == default && $("$cli" ls -s default) == '  1  1 · Build' ]]
+[[ $("$cli" session rm studio) == studio ]]
+[[ $("$cli" ls) == default && $("$cli" term ls -s default) == '  1  1 · Build' ]]
 echo 'one-shot CLI: both sessions use ID 1; input, resize, label, rename and removal stay scoped'
 
 [[ $("$cli" new history) == history ]]
@@ -148,10 +148,11 @@ beta=$!
 wait_for_text "$fixture_dir/beta.log" '^listening unix:'
 printf 'return {servers={beta="unix://%s/howl-sessions/beta.sock"}}\n' "$XDG_RUNTIME_DIR" >"$client_config"
 expect_view 'beta pid=' -s beta -t 1 --server beta >/dev/null
+[[ $("$cli" session ls --server beta) == beta ]]
 [[ -z $("$cli" scrollback get --server beta -s beta -t 1) ]]
 "$cli" send -s beta -t 1 --server beta --input $'title\n' >/dev/null
 for ((attempt=0;attempt<120;attempt++)); do
-    output=$("$cli" ls --server beta -s beta)
+    output=$("$cli" term ls --server beta -s beta)
     if [[ $output == '  1  1 · beta updated' ]]; then break; fi
     sleep .025
 done
@@ -211,7 +212,7 @@ printf '%s\n' '#!/howl-sessions-smoke-no-such-interpreter' >"$fixture_dir/child"
 status=0
 output=$("$cli" term new -s default 2>&1) || status=$?
 [[ $status == 1 && $output == *"no terminal created"* ]]
-[[ $("$cli" ls -s default) == '  1  term1' ]]
+[[ $("$cli" term ls -s default) == '  1  term1' ]]
 expect_view child-ready -s default -t 1 >/dev/null
 "$cli" stop >/dev/null
 wait "$alpha"
@@ -223,7 +224,7 @@ wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 status=0
 output=$("$cli" term new -s default 2>&1) || status=$?
 [[ $status == 1 && $output == *"terminal limit; no terminal created"* ]]
-[[ $("$cli" ls -s default | grep -c '^  [0-9]') == 16 ]]
+[[ $("$cli" term ls -s default | grep -c '^  [0-9]') == 16 ]]
 "$cli" stop >/dev/null
 wait "$alpha"
 alpha=
@@ -351,13 +352,13 @@ alpha=$!
 wait_for_text "$fixture_dir/alpha.log" '^listening unix:'
 [[ -z $("$cli" ls) ]]
 [[ $("$cli" new work) == work ]]
-[[ -z $("$cli" ls -s work) ]]
+[[ -z $("$cli" term ls -s work) ]]
 [[ $("$cli" term new -s work) == 1 ]]
 "$cli" send -s work -t 1 --input $'printf "EMPTY_SERVER_CANARY:%s\\n" "$0"\n' >/dev/null
 expect_view 'EMPTY_SERVER_CANARY:/bin/sh' -s work -t 1 >/dev/null
 "$cli" send -s work -t 1 --input $'exit 9\n' >/dev/null
 for ((attempt=0;attempt<120;attempt++)); do
-    output=$("$cli" ls -s work)
+    output=$("$cli" term ls -s work)
     [[ -z $output ]] && break
     sleep .025
 done

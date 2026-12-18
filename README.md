@@ -114,7 +114,7 @@ TTY. It renders the current grid and cursor in a local alternate screen,
 with default, indexed and RGB colours, bold, dim, italic, underline, reverse
 video, and strike. Images, custom palettes, alpha, and interactive scrollback
 are out of scope. Style is typed snapshot data, not escape-sequence replay;
-\`hs show\` remains plain text. Use the same build of all three binaries. The underlying terminal
+`hs show` remains plain text. Use the same build of all three binaries. The underlying terminal
 outlives the host. Howl App and the **hs** automation CLI stay independent.
 
 ## Local input plans
@@ -245,16 +245,22 @@ them; neither command scans their directory. **stop NAME** still addresses
 that exact local development socket. A duplicate name is refused before
 starting a child, and no socket owned by another process is reclaimed.
 
-Use `hs ls` for local session names, `hs new NAME` to create an empty
-session, `hs rename NAME NEW_NAME` to change its lookup name without
-affecting attachments, and `hs rm NAME` to remove
-an empty session. A nonempty session is refused. A session created explicitly
+List or manage sessions:
+
+    hs session ls
+    hs session new NAME
+    hs session rename NAME NEW_NAME
+    hs session rm NAME
+
+The existing top-level `ls`, `new`, `rename` and `rm` are shortcuts. Renaming
+a session preserves attachments; removal requires an empty session.
+A session created explicitly
 can remain empty; the bootstrap session still retires on its last terminal.
 In bootstrap mode the server exits when it has no sessions left; in empty-start mode it stays available.
 
-Within a session:
+Within a session (use `hs term ls -s NAME` instead of the old `hs ls -s NAME`):
 
-    hs ls -s NAME
+    hs term ls -s NAME
     hs term new -s NAME
     hs term rename -s NAME -t ID LABEL
     hs term rm -s NAME -t ID

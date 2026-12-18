@@ -143,7 +143,7 @@ def main(server, hs, tui, nvim=None):
                     host.send(b"d")
                     host.leave(0)
                 assert service.poll() is None
-                assert run("ls", "-s", "first").strip()
+                assert run("term", "ls", "-s", "first").strip()
                 idle = run("show", "-s", "first", "-t", "1")
                 assert b"LOCAL_HOST_PID=" not in idle
                 with Host(tui, env, "-s", "work", "-t", "1") as host:

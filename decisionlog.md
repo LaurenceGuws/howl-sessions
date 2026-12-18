@@ -429,3 +429,10 @@ monitor or guessed client geometry. Decline queries for desktop window
 state, position, and icon title. Ignore requests to mutate the desktop
 window or PTY size; attached client resize admission remains authoritative.
 No Sessions wire change or desktop capabilities are added.
+
+## Put inventory under the matching CLI resource
+
+Sessions and terminals each offer a discoverable ls alongside their other
+commands. Keep the existing top-level session shortcuts, but retire the
+overloaded ls -s form in favour of term ls -s NAME. Both inventory commands
+keep named-server selection, output format and the existing wire.
