@@ -452,3 +452,11 @@ visibility and blink. The TUI emits local cursor-style controls only when
 the visible shape or blink changes. Leaving the alternate screen restores
 the local terminal's configured cursor style instead of leaving a remote
 program's setting behind. No terminal queries or raw escape forwarding.
+
+## Answer color preference from the virtual terminal
+
+Resolve CSI ?996 n from the virtual terminal background using Howl's luma
+threshold. This does not query a connected client's desktop theme. Consume
+requests without a reply when Sessions owns no provider or UI to apply
+them; keep the exact typed reply path for requests that require one.
+No Sessions wire change.

@@ -96,7 +96,7 @@ def expect_corner(host, rows, cols):
     host.expect(f"\x1b[{rows};1H".encode() + b" " * (cols - 12) + b"EDGE_WITNESS", start=start)
 
 
-def main(server, hs, tui, nvim=None):
+def main(server, hs, tui, nvim=None, yazi=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
         env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color", INPUTRC="/dev/null")
@@ -221,6 +221,27 @@ def main(server, hs, tui, nvim=None):
                         host.send(b"\x1dd")
                         host.leave(0)
                     print("hs-tui: real Neovim cursor mode switches, styling, resize, and clipboard-query regression passed")
+                if yazi is not None:
+                    fixture = Path(private) / "files"
+                    fixture.mkdir()
+                    (fixture / "YAZI_STARTUP_WITNESS.txt").touch()
+                    assert run("session", "new", "files").strip() == b"files"
+                    assert run("term", "new", "-s", "files").strip() == b"1"
+                    with Host(tui, env, "-s", "files", "-t", "1") as host:
+                        host.expect(b"\x1b[?1049h")
+                        host.send((
+                            "env " + " ".join(
+                                f"XDG_{kind}_HOME={shlex.quote(str(Path(private) / kind.lower()))}"
+                                for kind in ("CONFIG", "STATE", "CACHE", "DATA")
+                            ) + f" {shlex.quote(yazi)} {shlex.quote(str(fixture))}; "
+                            "printf 'YAZI_%s=%s\\n' EXIT \"$?\"\n"
+                        ).encode())
+                        host.expect(b"YAZI_STARTUP_WITNESS.txt")
+                        host.send(b"q")
+                        host.expect(b"YAZI_EXIT=0")
+                        host.send(b"\x1dd")
+                        host.leave(0)
+                    print("hs-tui: real Yazi opened a fixture directory and exited; checking original sibling")
                 with Host(tui, env, "-s", "first", "-t", "1") as host:
                     host.expect(b"SIBLING_PID=" + sibling)
                     host.send(b"printf 'SAME_SIBLING_%s=%s\\n' PID \"$$\"\n")

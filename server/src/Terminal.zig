@@ -352,8 +352,7 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
         if (progress.consumed == 0) return error.VtFeedStalled;
         while (self.emulator.consequenceHead()) |head| {
             switch (head) {
-                // This host has no bell UI. A bell has no PTY reply.
-                .bell => |bell| try self.emulator.consumeConsequence(bell.id),
+                .color_preference_query => |query| try self.emulator.replyColorPreference(query.id, self.colorPreference()),
                 .container => |request| try self.handleContainer(request),
                 .clipboard => |request| switch (request.protocol) {
                     // No host clipboard is attached. Drop writes and answer
@@ -368,15 +367,21 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
                     },
                     .kitty_5522 => try self.emulator.declineKittyClipboard(request.generation),
                 },
-                else => {
-                    std.log.warn("unsupported terminal host request: {s}", .{@tagName(head)});
-                    return error.UnsupportedHostConsequence;
-                },
+                // No host UI or provider is attached. Discard side-effect
+                // requests; VT rejects this operation if a reply is required.
+                else => try self.emulator.consumeConsequence(head.id()),
             }
         }
         if (self.write_closed) try self.retireUndeliverableReplies();
         remaining = remaining[progress.consumed..];
     }
+}
+
+fn colorPreference(self: *const Terminal) vt.Terminal.ColorSchemePreference {
+    // Use the virtual terminal background, not the attached program or UI theme.
+    const background = self.emulator.presentation().background;
+    const luma = @as(u32, background.r) * 299 + @as(u32, background.g) * 587 + @as(u32, background.b) * 114;
+    return if (luma >= 128000) .light else .dark;
 }
 
 fn handleContainer(self: *Terminal, occurrence: vt.Terminal.ContainerOccurrence) !void {
@@ -468,6 +473,25 @@ test "window geometry reports the terminal grid and declines desktop requests" {
     try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
     try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
     try expectRow(&terminal, 0, "after-window-requests");
+}
+
+test "the color preference query follows the virtual background" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal,
+        \\set -eu
+        \\/usr/bin/stty raw -echo
+        \\printf '\033[?996n'
+        \\dark=$(/usr/bin/dd bs=1 count=9 status=none)
+        \\[[ $dark == $'\033[?997;1n' ]] || exit 95
+        \\printf '\033]11;#f6f4ef\a\033[?996n\033[5n'
+        \\light=$(/usr/bin/dd bs=1 count=13 status=none)
+        \\[[ $light == $'\033[?997;2n\033[0n' ]] || exit 96
+        \\printf 'after-color-query'
+    );
+    defer terminal.deinit();
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
+    try expectRow(&terminal, 0, "after-color-query");
 }
 
 test "a real child receives older reply, local input and newer reply in order at its new size" {
