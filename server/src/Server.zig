@@ -867,6 +867,10 @@ fn readPeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
                 entry.detach(self.allocator);
                 return;
             };
+            if (request.kind == .paste) {
+                entry.detach(self.allocator);
+                return;
+            }
             peer.length = request.length;
             peer.kind = request.kind;
             peer.phase = .request_body;
@@ -910,7 +914,8 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
         .tag => {
             peer.drive_read = if (std.mem.eql(u8, buffer, &Protocol.seen_tag))
                 .seen
-            else if (std.mem.eql(u8, buffer, &Protocol.input_tag) or std.mem.eql(u8, buffer, &Protocol.resize_tag))
+            else if (std.mem.eql(u8, buffer, &Protocol.input_tag) or std.mem.eql(u8, buffer, &Protocol.resize_tag) or
+                std.mem.eql(u8, buffer, &Protocol.paste_tag))
                 .control_header
             else {
                 entry.detach(self.allocator);
@@ -977,6 +982,16 @@ fn applyControl(entry: *Session.Entry, kind: Protocol.Request.Kind, buffer: []co
     if (entry.input.active != null) return .busy;
     return switch (kind) {
         .input => queueInput(entry.terminal, buffer),
+        .paste => blk: {
+            entry.terminal.queuePaste(buffer) catch |err| break :blk switch (err) {
+                error.PasteDisabled => .paste_disabled,
+                error.InvalidPaste => .invalid_paste,
+                error.ChildClosed => .closed,
+                error.InputPending => .busy,
+                error.InputTooLarge => .failed,
+            };
+            break :blk .accepted;
+        },
         .resize => resize(entry.terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
     };
 }

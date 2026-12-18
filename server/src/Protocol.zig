@@ -1,7 +1,7 @@
 //! Bounded terminal snapshots. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 11;
+const version: u8 = 12;
 
 /// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
@@ -403,6 +403,29 @@ pub const HeaderBytes = [33]u8;
 pub const max_input_bytes = 4096;
 /// Identifies an input request on an attachment.
 pub const input_tag = [4]u8{ 'H', 'S', version, 3 };
+/// Paste travels as text until the server can check the application's mode.
+pub const Paste = struct {
+    /// Bracketed paste delimiters on the terminal side, not on the wire.
+    pub const start = "\x1b[200~";
+    /// Bracketed paste terminator paired with start.
+    pub const end = "\x1b[201~";
+    /// Leave space for both delimiters in the one PTY input slot.
+    pub const max_bytes = max_input_bytes - start.len - end.len;
+
+    /// Accepts only UTF-8 text, horizontal tabs and line breaks.
+    pub fn valid(bytes: []const u8) bool {
+        if (bytes.len == 0 or bytes.len > max_bytes) return false;
+        const utf8 = std.unicode.Utf8View.init(bytes) catch return false;
+        var points = utf8.iterator();
+        while (points.nextCodepoint()) |scalar| switch (scalar) {
+            9, 10, 13 => {},
+            else => if (!safeScalar(scalar)) return false,
+        };
+        return true;
+    }
+};
+/// Identifies a complete paste request on a duplex attachment.
+pub const paste_tag = [4]u8{ 'H', 'S', version, 23 };
 /// Identifies a resize request on an attachment.
 pub const resize_tag = [4]u8{ 'H', 'S', version, 5 };
 /// Identifies a control receipt on an attachment.
@@ -419,7 +442,7 @@ pub const Request = struct {
     length: u16,
 
     /// Control kinds sharing a bounded, attachment-fenced envelope.
-    pub const Kind = enum { input, resize };
+    pub const Kind = enum { input, resize, paste };
 
     /// Encodes a header before the payload; it never copies the payload.
     pub fn encode(self: Request) RequestBytes {
@@ -427,6 +450,7 @@ pub const Request = struct {
         bytes[0..4].* = switch (self.kind) {
             .input => input_tag,
             .resize => resize_tag,
+            .paste => paste_tag,
         };
         std.mem.writeInt(u64, bytes[4..12], self.attachment, .big);
         std.mem.writeInt(u16, bytes[12..14], self.length, .big);
@@ -439,6 +463,8 @@ pub const Request = struct {
             .input
         else if (std.mem.eql(u8, bytes[0..4], &resize_tag))
             .resize
+        else if (std.mem.eql(u8, bytes[0..4], &paste_tag))
+            .paste
         else
             return error.InvalidRequestFrame;
         const id = std.mem.readInt(u64, bytes[4..12], .big);
@@ -447,6 +473,7 @@ pub const Request = struct {
         switch (kind) {
             .input => if (length == 0 or length > max_input_bytes) return error.InvalidRequestFrame,
             .resize => if (length != @sizeOf(Size.Bytes)) return error.InvalidRequestFrame,
+            .paste => if (length == 0 or length > Paste.max_bytes) return error.InvalidRequestFrame,
         }
         return .{ .kind = kind, .attachment = id, .length = length };
     }
@@ -481,6 +508,8 @@ pub const ControlResult = enum(u8) {
     closed = 2,
     invalid_size = 3,
     failed = 4,
+    paste_disabled = 5,
+    invalid_paste = 6,
 
     /// Encodes the admission outcome for exactly one attachment.
     pub fn encode(self: ControlResult, attachment: u64) ResultBytes {
@@ -502,6 +531,8 @@ pub const ControlResult = enum(u8) {
             2 => .closed,
             3 => .invalid_size,
             4 => .failed,
+            5 => .paste_disabled,
+            6 => .invalid_paste,
             else => error.InvalidControlResult,
         };
     }
@@ -516,6 +547,17 @@ test "input headers and acknowledgments reject stale attachments and over-budget
     const ack = ControlResult.accepted.encode(4);
     try std.testing.expectEqual(ControlResult.accepted, try ControlResult.decode(&ack, 4));
     try std.testing.expectError(error.InvalidControlResult, ControlResult.decode(&ack, 5));
+}
+
+test "paste has its own bounded request and accepts only literal text" {
+    var bytes = (Request{ .kind = .paste, .attachment = 4, .length = Paste.max_bytes }).encode();
+    try std.testing.expectEqual(Request.Kind.paste, (try Request.decode(&bytes, 4)).kind);
+    std.mem.writeInt(u16, bytes[12..14], Paste.max_bytes + 1, .big);
+    try std.testing.expectError(error.InvalidRequestFrame, Request.decode(&bytes, 4));
+    try std.testing.expect(Paste.valid("ا\ntext\tmore\r"));
+    try std.testing.expect(!Paste.valid("abc" ++ Paste.end ++ "more\n"));
+    try std.testing.expect(!Paste.valid("a\x1dd"));
+    try std.testing.expect(!Paste.valid("\xff"));
 }
 
 test "resize shares attachment fencing but requires exactly one size payload" {

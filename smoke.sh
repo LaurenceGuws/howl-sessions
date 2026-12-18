@@ -176,14 +176,14 @@ read -r _ endpoint <"$fixture_dir/alpha.log"
 port=${endpoint##*:}
 printf 'return {servers={lab="tcp://127.0.0.1:%s"}}\n' "$port" >"$client_config"
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
-printf 'HS\x0b\x0a' >&"$dev_fd"
+printf 'HS\x0c\x0a' >&"$dev_fd"
 status=0
 IFS= read -r -N 4 -t 2 wrong_receipt <&"$dev_fd" 2>/dev/null || status=$?
 [[ $status == 1 && -z $wrong_receipt ]]
 exec {dev_fd}>&-
 exec {dev_fd}<>"/dev/tcp/127.0.0.1/$port"
 padding=$(printf '%130s' '')
-printf 'HS\x0b\x11\x04\x07default%b' "${padding// /\\000}" >&"$dev_fd"
+printf 'HS\x0c\x11\x04\x07default%b' "${padding// /\\000}" >&"$dev_fd"
 status=0
 IFS= read -r -N 1 -t 2 wrong_receipt <&"$dev_fd" 2>/dev/null || status=$?
 [[ $status == 1 && -z $wrong_receipt ]]

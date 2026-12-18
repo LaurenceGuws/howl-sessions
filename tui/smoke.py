@@ -96,6 +96,39 @@ def expect_corner(host, rows, cols):
     host.expect(f"\x1b[{rows};1H".encode() + b" " * (cols - 12) + b"EDGE_WITNESS", start=start)
 
 
+def expect_paste(tui, env, run, private):
+    assert run("session", "new", "paste").strip() == b"paste"
+    assert run("term", "new", "-s", "paste").strip() == b"1"
+    result = Path(private) / "paste-result"
+    filename = shlex.quote(str(result))
+    with Host(tui, env, "-s", "paste", "-t", "1") as host:
+        host.expect(b"\x1b[?2004h")
+        host.send(b"bind 'set enable-bracketed-paste on'; printf 'PASTE_%s\\n' READY\n")
+        host.expect(b"PASTE_READY")
+        text = (f"printf first > {filename}\n"
+                f"printf second >> {filename}").encode()
+        host.send(b"\x1b[20")
+        host.send(b"0~" + text + b"\x1b[20")
+        host.send(b"1~")
+        host.expect(b"printf second >> ")
+        assert not result.exists(), "paste executed before Enter"
+        host.send(b"\r")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if result.exists() and result.read_bytes() == b"firstsecond":
+                break
+            time.sleep(0.02)
+        assert result.read_bytes() == b"firstsecond"
+        host.send(b"bind 'set enable-bracketed-paste off'; printf 'REFUSAL_%s\\n' READY\n")
+        host.expect(b"REFUSAL_READY")
+        host.send(b"\x1b[200~" + f"printf unsafe >> {filename}\n".encode() + b"\x1b[201~")
+        host.expect(b"paste not sent: the application has not enabled bracketed paste")
+        host.leave(1)
+    assert result.read_bytes() == b"firstsecond"
+    assert run("term", "ls", "-s", "paste").strip().startswith(b"1")
+    print("hs-tui: Bash Readline inserts multiline paste without execution; unbracketed application refused")
+
+
 def main(server, hs, tui, nvim=None, yazi=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
@@ -248,6 +281,7 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     host.expect(b"SAME_SIBLING_PID=" + sibling)
                     host.send(b"\x1dd")
                     host.leave(0)
+                expect_paste(tui, env, run, private)
                 assert b"stop accepted" in run("stop")
                 assert service.wait(timeout=5) == 0
             finally:

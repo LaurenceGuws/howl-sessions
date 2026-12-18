@@ -131,6 +131,19 @@ pub fn queueInput(self: *Terminal, bytes: []const u8) InputError!void {
     self.replies_before_input = self.emulator.replyBytes().len;
 }
 
+/// Captures one whole paste under the child application's current VT mode.
+pub fn queuePaste(self: *Terminal, text: []const u8) (InputError || error{ PasteDisabled, InvalidPaste })!void {
+    if (!Protocol.Paste.valid(text)) return error.InvalidPaste;
+    if (!self.emulator.interactionState().bracketed_paste) return error.PasteDisabled;
+    const prefix = Protocol.Paste.start;
+    const end = Protocol.Paste.end;
+    var bytes: [max_input_bytes]u8 = undefined;
+    @memcpy(bytes[0..prefix.len], prefix);
+    @memcpy(bytes[prefix.len..][0..text.len], text);
+    @memcpy(bytes[prefix.len + text.len ..][0..end.len], end);
+    try self.queueInput(bytes[0 .. prefix.len + text.len + end.len]);
+}
+
 /// Sends one semantic input edge using the live VT's negotiated modes.
 pub fn queueEvent(self: *Terminal, allocator: std.mem.Allocator, event: vt.Terminal.InputEvent) !bool {
     if (self.write_closed or self.child_exit != null) return error.ChildClosed;

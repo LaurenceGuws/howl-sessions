@@ -460,3 +460,14 @@ threshold. This does not query a connected client's desktop theme. Consume
 requests without a reply when Sessions owns no provider or UI to apply
 them; keep the exact typed reply path for requests that require one.
 No Sessions wire change.
+
+## Keep interactive paste separate from ordinary keys
+
+Capture local bracketed-paste markers across reads and forward one bounded
+UTF-8 paste request. Only the server checks whether the child actually
+enabled bracketed paste and frames the complete slot. Disabled mode,
+oversize or invalid control characters do not degrade to raw input. Disable
+the local paste reporting we enabled on exit, and never replay a request
+with a lost receipt.
+Wire v12 adds a duplex paste action; the automation CLI's literal send is
+unchanged.

@@ -5,10 +5,12 @@ const linux = std.os.linux;
 const Client = @import("session_client");
 const Socket = Client.Socket;
 const Protocol = Client.Protocol;
+const Paste = @import("Paste.zig");
+const input_chunk = 1024;
 const Drive = @This();
 const turn_ms = 3000;
-const enter_screen = "\x1b[?1049h";
-const leave_screen = "\x18\x1b[0m\x1b[?1049l\x1b[0 q\x1b[?25h";
+const enter_screen = "\x1b[?1049h\x1b[?2004h";
+const leave_screen = "\x18\x1b[?2004l\x1b[0m\x1b[?1049l\x1b[0 q\x1b[?25h";
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
 const Send = enum { idle, control, seen };
 
@@ -60,10 +62,10 @@ const Tty = struct {
         return .{ .saved = saved, .signal_fd = signal_fd, .previous_mask = previous_mask };
     }
 
-    fn restore(self: *const Tty, fd: linux.fd_t) !void {
+    fn restore(self: *const Tty, fd: linux.fd_t, discard_input: bool) !void {
         defer restoreMask(&self.previous_mask);
         defer Socket.close(self.signal_fd);
-        try set(fd, &self.saved);
+        try setMode(fd, &self.saved, if (discard_input) .FLUSH else .NOW);
     }
 
     fn size(fd: linux.fd_t) !?Protocol.Size {
@@ -79,7 +81,11 @@ const Tty = struct {
     }
 
     fn set(fd: linux.fd_t, attributes: *const linux.termios) !void {
-        while (true) switch (linux.errno(linux.tcsetattr(fd, .NOW, attributes))) {
+        return setMode(fd, attributes, .NOW);
+    }
+
+    fn setMode(fd: linux.fd_t, attributes: *const linux.termios, mode: linux.TCSA) !void {
+        while (true) switch (linux.errno(linux.tcsetattr(fd, mode, attributes))) {
             .SUCCESS => return,
             .INTR => continue,
             else => return error.TtyModeFailed,
@@ -132,6 +138,11 @@ test "interactive escape spans reads and can send a literal prefix" {
 allocator: std.mem.Allocator,
 tty: Tty,
 escape: Escape = .{},
+paste: Paste = .{},
+marker_until: ?Socket.Deadline = null,
+local_input: [input_chunk]u8 = undefined,
+local_start: usize = 0,
+local_end: usize = 0,
 detaching: bool = false,
 socket: linux.fd_t,
 display: linux.fd_t,
@@ -189,7 +200,7 @@ pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, te
     }
     const result = drive.pump(display);
     const screen_result = drive.leaveScreen();
-    try tty.restore(display);
+    try tty.restore(display, drive.paste.active or drive.local_start < drive.local_end);
     try screen_result;
     try result;
 }
@@ -210,6 +221,15 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
             }
         }
     }
+    if (self.canReadKeys()) {
+        if (self.local_start < self.local_end) try self.consumeLocal();
+        if (self.canReadKeys()) if (self.marker_until) |deadline| {
+            if (try deadline.remaining() == 0) {
+                self.marker_until = null;
+                try self.sendKeys(self.paste.flushOpener());
+            }
+        };
+    }
     var timeout: i32 = -1;
     for ([_]?Socket.Deadline{ self.read_until, self.control_until, self.drain_until }, 0..) |limit, index| {
         if (limit) |deadline| {
@@ -222,6 +242,10 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
             timeout = if (timeout < 0) remaining else @min(timeout, remaining);
         }
     }
+    if (self.canReadKeys()) if (self.marker_until) |deadline| {
+        const remaining = try deadline.remaining();
+        timeout = if (timeout < 0) remaining else @min(timeout, remaining);
+    };
     if (self.sending == .idle) {
         if (self.seen_pending)
             self.sending = .seen
@@ -230,7 +254,7 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
     }
     var fds = [_]linux.pollfd{
         .{ .fd = if (self.socket_open) self.socket else -1, .events = linux.POLL.IN | (if (self.sending != .idle) @as(i16, linux.POLL.OUT) else 0) },
-        .{ .fd = if (self.stdin_open and !self.detaching and self.socket_open and self.attachment != null and self.control_until == null) input_fd else -1, .events = linux.POLL.IN },
+        .{ .fd = if (self.canReadKeys() and self.local_start == self.local_end) input_fd else -1, .events = linux.POLL.IN },
         .{ .fd = if (self.output != null) self.display else -1, .events = linux.POLL.OUT },
         .{ .fd = self.tty.signal_fd, .events = linux.POLL.IN },
     };
@@ -260,12 +284,14 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
     if (fds[2].revents & linux.POLL.OUT != 0) try self.writeDisplay();
 }
 
+fn canReadKeys(self: *const Drive) bool {
+    return self.stdin_open and self.screen_started and !self.detaching and self.socket_open and
+        self.attachment != null and self.control_until == null;
+}
+
 fn readInput(self: *Drive, fd: linux.fd_t) !void {
-    if (!self.socket_open) return;
-    const header_len = @sizeOf(Protocol.RequestBytes);
-    const data = self.control[header_len..];
-    var raw: [Protocol.max_input_bytes - 1]u8 = undefined;
-    const read = linux.read(fd, &raw, raw.len);
+    if (!self.canReadKeys()) return;
+    const read = linux.read(fd, &self.local_input, self.local_input.len);
     switch (linux.errno(read)) {
         .AGAIN, .INTR => return,
         .SUCCESS => {},
@@ -273,9 +299,33 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
     }
     if (read == 0) {
         self.stdin_open = false;
-        return;
+        if (self.paste.active) return error.IncompletePaste;
+        return self.sendKeys(self.paste.flushOpener());
     }
-    const filtered = self.escape.filter(raw[0..read], data);
+    self.local_start = 0;
+    self.local_end = read;
+    try self.consumeLocal();
+}
+
+fn consumeLocal(self: *Drive) !void {
+    var keys: [input_chunk + Protocol.Paste.start.len]u8 = undefined;
+    const scan = self.paste.scan(self.local_input[self.local_start..self.local_end], &keys);
+    self.local_start += scan.consumed;
+    self.marker_until = if (self.paste.pendingOpener()) try Socket.Deadline.start(30) else null;
+    switch (scan.event) {
+        .none => {},
+        .keys => |len| try self.sendKeys(keys[0..len]),
+        .too_large => return error.PasteTooLarge,
+        .paste => |len| {
+            const data = self.control[@sizeOf(Protocol.RequestBytes)..][0..len];
+            @memcpy(data, self.paste.text[0..len]);
+            try self.queueControl(.paste, len);
+        },
+    }
+}
+
+fn sendKeys(self: *Drive, raw: []const u8) !void {
+    const filtered = self.escape.filter(raw, self.control[@sizeOf(Protocol.RequestBytes)..]);
     self.detaching = filtered.detach;
     if (filtered.len != 0) try self.queueControl(.input, filtered.len);
 }
@@ -351,6 +401,8 @@ fn readSocket(self: *Drive) !void {
                 .busy => return error.TerminalBusy,
                 .closed => return error.ChildClosed,
                 .invalid_size => return error.InvalidTerminalSize,
+                .paste_disabled => return error.PasteDisabled,
+                .invalid_paste => return error.InvalidPaste,
                 else => return error.ControlFailed,
             }
             self.control_until = null;
