@@ -1,13 +1,13 @@
-//! Foreground terminal client. Socket, stdin and display have
-//! separate readiness; display consumption only governs the snapshot credit.
+//! Owns one live terminal attachment. A slow display delays frame credit,
+//! not remote PTY output.
 const std = @import("std");
 const linux = std.os.linux;
 const Client = @import("session_client");
 const Socket = Client.Socket;
 const Protocol = Client.Protocol;
-const Input = @import("Input.zig");
+const InputDecoder = @import("InputDecoder.zig");
 const input_chunk = 1024;
-const Drive = @This();
+const Attachment = @This();
 const turn_ms = 3000;
 const enter_screen = "\x1b[?1049h\x1b[?2004h";
 const leave_screen = "\x18\x1b[?2004l\x1b[0m\x1b[?1049l\x1b[0 q\x1b[?25h";
@@ -139,7 +139,7 @@ test "interactive escape spans reads and can send a literal prefix" {
 allocator: std.mem.Allocator,
 tty: Tty,
 escape: Escape = .{},
-input: Input = .{},
+input: InputDecoder = .{},
 marker_until: ?Socket.Deadline = null,
 history_offset: u16 = 0,
 can_page_up: bool = false,
@@ -198,24 +198,24 @@ pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, te
     const deadline = try Socket.Deadline.start(turn_ms);
     try Client.startDrive(fd, session, terminal, deadline);
     const tty = try Tty.open(display);
-    var drive: Drive = .{ .allocator = allocator, .socket = fd, .display = display, .read_until = deadline, .tty = tty, .desired_size = size };
+    var attachment: Attachment = .{ .allocator = allocator, .socket = fd, .display = display, .read_until = deadline, .tty = tty, .desired_size = size };
     defer {
-        if (drive.body) |buffer| allocator.free(buffer);
-        if (drive.output) |buffer| allocator.free(buffer);
+        if (attachment.body) |buffer| allocator.free(buffer);
+        if (attachment.output) |buffer| allocator.free(buffer);
     }
-    const result = drive.pump(display);
-    const screen_result = drive.leaveScreen();
-    try tty.restore(display, drive.input.active or drive.local_start < drive.local_end);
+    const result = attachment.pump(display);
+    const screen_result = attachment.leaveScreen();
+    try tty.restore(display, attachment.input.active or attachment.local_start < attachment.local_end);
     try screen_result;
     try result;
 }
-fn pump(self: *Drive, fd: linux.fd_t) !void {
+fn pump(self: *Attachment, fd: linux.fd_t) !void {
     while ((self.socket_open or self.output != null) and !(self.detaching and self.control_until == null))
         try self.step(fd);
     if (self.control_until != null) return error.ControlOutcomeUnknown;
 }
 
-fn step(self: *Drive, input_fd: linux.fd_t) !void {
+fn step(self: *Attachment, input_fd: linux.fd_t) !void {
     if (self.socket_open and !self.detaching and self.attachment != null and self.control_until == null and self.view_until == null) {
         if (self.desired_size) |size| {
             const previous = self.remote_size.?;
@@ -301,12 +301,12 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
     if (fds[2].revents & linux.POLL.OUT != 0) try self.writeDisplay();
 }
 
-fn canReadKeys(self: *const Drive) bool {
+fn canReadKeys(self: *const Attachment) bool {
     return self.stdin_open and self.screen_started and !self.detaching and self.socket_open and
         self.attachment != null and self.control_until == null and self.view_until == null;
 }
 
-fn readInput(self: *Drive, fd: linux.fd_t) !void {
+fn readInput(self: *Attachment, fd: linux.fd_t) !void {
     if (!self.canReadKeys()) return;
     const read = linux.read(fd, &self.local_input, self.local_input.len);
     switch (linux.errno(read)) {
@@ -324,7 +324,7 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
     try self.consumeLocal();
 }
 
-fn consumeLocal(self: *Drive) !void {
+fn consumeLocal(self: *Attachment) !void {
     var keys: [input_chunk + Protocol.Paste.start.len]u8 = undefined;
     const scan = self.input.scan(self.local_input[self.local_start..self.local_end], &keys, self.can_page_up, self.history_offset != 0);
     self.local_start += scan.consumed;
@@ -343,14 +343,14 @@ fn consumeLocal(self: *Drive) !void {
     }
 }
 
-fn sendKeys(self: *Drive, raw: []const u8) !void {
+fn sendKeys(self: *Attachment, raw: []const u8) !void {
     if (self.history_offset != 0) return;
     const filtered = self.escape.filter(raw, self.control[@sizeOf(Protocol.RequestBytes)..]);
     self.detaching = filtered.action == .detach;
     if (filtered.len != 0) try self.queueControl(.input, filtered.len);
 }
 
-fn navigate(self: *Drive, action: Input.Page) !void {
+fn navigate(self: *Attachment, action: InputDecoder.Page) !void {
     const offset = self.history_offset;
     const step_rows = @max(1, self.snapshot_header.rows -| 1);
     try self.selectHistory(switch (action) {
@@ -360,7 +360,7 @@ fn navigate(self: *Drive, action: Input.Page) !void {
     });
 }
 
-fn selectHistory(self: *Drive, offset: u16) !void {
+fn selectHistory(self: *Attachment, offset: u16) !void {
     const header_len = @sizeOf(Protocol.RequestBytes);
     std.mem.writeInt(u16, self.control[header_len..][0..2], offset, .big);
     self.history_target = offset != 0;
@@ -369,7 +369,7 @@ fn selectHistory(self: *Drive, offset: u16) !void {
     try self.queueControl(.view, @sizeOf(Protocol.ViewOffset.Bytes));
 }
 
-fn queueControl(self: *Drive, kind: Protocol.Request.Kind, length: usize) !void {
+fn queueControl(self: *Attachment, kind: Protocol.Request.Kind, length: usize) !void {
     const header_len = @sizeOf(Protocol.RequestBytes);
     const header: Protocol.Request = .{ .kind = kind, .attachment = self.attachment.?, .length = @intCast(length) };
     self.control[0..header_len].* = header.encode();
@@ -377,7 +377,7 @@ fn queueControl(self: *Drive, kind: Protocol.Request.Kind, length: usize) !void 
     self.control_until = try Socket.Deadline.start(turn_ms);
 }
 
-fn readSocket(self: *Drive) !void {
+fn readSocket(self: *Attachment) !void {
     const target: []u8 = switch (self.receive) {
         .tag => self.header[0..4],
         .snapshot_header => &self.header,
@@ -458,13 +458,13 @@ fn readSocket(self: *Drive) !void {
     }
 }
 
-fn nextFrame(self: *Drive) void {
+fn nextFrame(self: *Attachment) void {
     self.receive = .tag;
     self.received = 0;
     self.read_until = null;
 }
 
-fn render(self: *Drive, body: []const u8) !void {
+fn render(self: *Attachment, body: []const u8) !void {
     var storage: std.Io.Writer.Allocating = .init(self.allocator);
     defer storage.deinit();
     const header = self.snapshot_header;
@@ -539,7 +539,7 @@ fn writeStyle(style: Protocol.Style, out: *std.Io.Writer) !void {
     try out.writeByte('m');
 }
 
-fn leaveScreen(self: *Drive) !void {
+fn leaveScreen(self: *Attachment) !void {
     if (!self.screen_started) return;
     const deadline = try Socket.Deadline.start(250);
     var remaining: []const u8 = leave_screen;
@@ -632,7 +632,7 @@ test "redraw changes cursor shape and blink only when needed, and respects hidde
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[?25h") == null);
 }
 
-fn writeDisplay(self: *Drive) !void {
+fn writeDisplay(self: *Attachment) !void {
     const output = self.output orelse return;
     const tail = output[self.output_sent..];
     const written = linux.write(self.display, tail.ptr, @min(4096, tail.len));
@@ -650,7 +650,7 @@ fn writeDisplay(self: *Drive) !void {
     self.seen_pending = true;
 }
 
-fn writeSocket(self: *Drive) !void {
+fn writeSocket(self: *Attachment) !void {
     const bytes: []const u8 = switch (self.sending) {
         .idle => return,
         .control => self.control[0..self.control_len],

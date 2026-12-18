@@ -1,7 +1,7 @@
 //! Classifies bracketed paste and local paging without scanning paste text for keys.
 const std = @import("std");
 const Wire = @import("session_client").Protocol.Paste;
-const Input = @This();
+const InputDecoder = @This();
 
 active: bool = false,
 matched: usize = 0,
@@ -16,7 +16,7 @@ const Event = union(enum) { none, keys: usize, page: Page, paste: usize, too_lar
 const Scan = struct { consumed: usize, event: Event };
 
 /// The ordinary output buffer must hold input.len plus one partial opener.
-pub fn scan(self: *Input, input: []const u8, keys: []u8, page_up: bool, browsing: bool) Scan {
+pub fn scan(self: *InputDecoder, input: []const u8, keys: []u8, page_up: bool, browsing: bool) Scan {
     std.debug.assert(keys.len >= input.len + Wire.start.len);
     var key_count: usize = 0;
     var i: usize = 0;
@@ -83,7 +83,7 @@ pub fn scan(self: *Input, input: []const u8, keys: []u8, page_up: bool, browsing
     return .{ .consumed = i, .event = if (key_count == 0) .none else .{ .keys = key_count } };
 }
 
-fn add(self: *Input, bytes: []const u8) void {
+fn add(self: *InputDecoder, bytes: []const u8) void {
     if (self.overflow or bytes.len > self.text.len - self.len) {
         self.overflow = true;
         return;
@@ -93,12 +93,12 @@ fn add(self: *Input, bytes: []const u8) void {
 }
 
 /// Distinguishes a lone Escape or ordinary partial CSI from a complete opener.
-pub fn pendingOpener(self: *const Input) bool {
+pub fn pendingOpener(self: *const InputDecoder) bool {
     return !self.active and self.matched != 0;
 }
 
 /// Releases only ordinary keys after the short prefix deadline or at EOF.
-pub fn flushOpener(self: *Input) []const u8 {
+pub fn flushOpener(self: *InputDecoder) []const u8 {
     if (!self.pendingOpener()) return "";
     const prefix = switch (self.page_prefix) {
         '5' => "\x1b[5",
@@ -111,7 +111,7 @@ pub fn flushOpener(self: *Input) []const u8 {
 }
 
 test "marker fragments retain paste atomically, with surrounding keys in order" {
-    var parser: Input = .{};
+    var parser: InputDecoder = .{};
     var keys: [40]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), parser.scan("a\x1b[20", &keys, false, false).event.keys);
     try std.testing.expectEqualStrings("a", keys[0..1]);
@@ -126,7 +126,7 @@ test "marker fragments retain paste atomically, with surrounding keys in order" 
 }
 
 test "an oversized paste never becomes keys; Escape and arrow still work" {
-    var parser: Input = .{};
+    var parser: InputDecoder = .{};
     var keys: [Wire.max_bytes + Wire.start.len]u8 = undefined;
     try std.testing.expectEqual(Event.none, parser.scan("\x1b", &keys, false, false).event);
     try std.testing.expectEqualStrings("\x1b", parser.flushOpener());
@@ -139,7 +139,7 @@ test "an oversized paste never becomes keys; Escape and arrow still work" {
 }
 
 test "paging is contextual and preserves surrounding keys and paste" {
-    var parser: Input = .{};
+    var parser: InputDecoder = .{};
     var keys: [64]u8 = undefined;
     const prefix = parser.scan("a\x1b[5", &keys, true, false);
     try std.testing.expectEqualStrings("a", keys[0..prefix.event.keys]);

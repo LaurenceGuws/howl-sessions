@@ -4,7 +4,7 @@ const cli = @import("cli");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 const Inventory = Client.Protocol.Inventory;
-const Drive = @import("Drive.zig");
+const Attachment = @import("Attachment.zig");
 const build_options = @import("build_options");
 const G = cli.Grammar(enum { open });
 
@@ -13,7 +13,7 @@ const command: G.Command = .{
     .description = "Choose and drive a terminal on the local Howl Sessions server",
     .action = .open,
     .delimiter = .forbidden,
-    .examples = &.{ "hs-tui", "hs-tui -s work -t 1", "In a terminal: Ctrl+] then s for history; PgUp/PgDn to browse; Esc to return" },
+    .examples = &.{ "hs-tui", "hs-tui -s work -t 1", "In a terminal: PgUp/PgDn to browse history; Esc to return" },
     .options = &.{
         .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .description = "Choose a named session without the picker; requires -t" },
         .{ .name = "terminal", .short = 't', .kind = .unsigned, .value_name = "ID", .description = "Stable terminal ID in that session; requires -s" },
@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !u8 {
     var count: usize = 0;
     while (args.next()) |arg| {
         if (count == tokens.len) {
-            try report(init, "too many arguments");
+            try printDiagnostic(init, "too many arguments");
             return 2;
         }
         tokens[count] = arg;
@@ -64,18 +64,18 @@ pub fn main(init: std.process.Init) !u8 {
             const session = call.option("session");
             const terminal = call.option("terminal");
             if ((session == null) != (terminal == null) or (terminal != null and terminal.?.unsigned == 0)) {
-                try report(init, "use -s NAME and a nonzero -t ID together, or omit both for the picker");
+                try printDiagnostic(init, "use -s NAME and a nonzero -t ID together, or omit both for the picker");
                 return 2;
             }
             const direct: ?Choice = if (session) |name| .{
                 .session = Socket.SessionName.parse(name.text) catch {
-                    try report(init, "invalid session name");
+                    try printDiagnostic(init, "invalid session name");
                     return 2;
                 },
                 .terminal = terminal.?.unsigned,
             } else null;
-            open(init, direct) catch |err| {
-                try report(init, switch (err) {
+            attachFromTty(init, direct) catch |err| {
+                try printDiagnostic(init, switch (err) {
                     error.TtyRequired, error.TtyNotForeground => "this host requires a foreground controlling terminal",
                     error.LocalViewportTooLarge => std.fmt.comptimePrint("viewport exceeds {d} cells or {d} rows/columns; shrink the local terminal and reattach", .{ Client.Protocol.max_cells, Client.Protocol.max_axis }),
                     error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available; start howl-session-server first",
@@ -98,14 +98,14 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn report(init: std.process.Init, message: []const u8) !void {
+fn printDiagnostic(init: std.process.Init, message: []const u8) !void {
     var buffer: [1024]u8 = undefined;
     var writer = std.Io.File.stderr().writer(init.io, &buffer);
     try writer.interface.print("hs-tui: {s}\n", .{message});
     try writer.interface.flush();
 }
 
-fn open(init: std.process.Init, direct: ?Choice) !void {
+fn attachFromTty(init: std.process.Init, direct: ?Choice) !void {
     const term = init.environ_map.get("TERM") orelse return error.TtyRequired;
     if (term.len == 0 or std.mem.eql(u8, term, "dumb")) return error.TtyRequired;
     const tty = std.posix.openat(std.Io.Dir.cwd().handle, "/dev/tty", .{
@@ -114,18 +114,18 @@ fn open(init: std.process.Init, direct: ?Choice) !void {
         .NOCTTY = true,
     }, 0) catch return error.TtyRequired;
     defer Socket.close(tty);
-    try Drive.requireForeground(tty);
+    try Attachment.requireForeground(tty);
     const path = Socket.localServerPath(init.environ_map.get("XDG_RUNTIME_DIR"), false) catch |err| switch (err) {
         error.FileNotFound => return error.LocalServerUnavailable,
         else => return err,
     };
-    const choice = direct orelse (try pick(init, tty, path) orelse return);
+    const choice = direct orelse (try pickTerminal(init, tty, path) orelse return);
     const fd = try Client.connect(.{ .unix = path }, try Socket.Deadline.start(3000));
     defer Socket.close(fd);
-    try Drive.run(init.gpa, fd, choice.session.slice(), choice.terminal);
+    try Attachment.run(init.gpa, fd, choice.session.slice(), choice.terminal);
 }
 
-fn pick(init: std.process.Init, tty: std.os.linux.fd_t, path: Socket.Path) !?Choice {
+fn pickTerminal(init: std.process.Init, tty: std.os.linux.fd_t, path: Socket.Path) !?Choice {
     const deadline = try Socket.Deadline.start(3000);
     const body = fetch: {
         const fd = try Client.connect(.{ .unix = path }, deadline);
@@ -176,5 +176,5 @@ fn pick(init: std.process.Init, tty: std.os.linux.fd_t, path: Socket.Path) !?Cho
 }
 
 test {
-    std.testing.refAllDecls(Drive);
+    std.testing.refAllDecls(Attachment);
 }
