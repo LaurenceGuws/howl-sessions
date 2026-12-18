@@ -76,7 +76,7 @@ class Host:
         raise AssertionError(f"missing {pattern!r}; tail={bytes(self.output[-512:])!r}")
 
     def leave(self, expected_status):
-        self.expect(b"\x1b[?1049l")
+        self.expect(b"\x1b[?1049l\x1b[0 q\x1b[?25h")
         assert self.process.wait(timeout=5) == expected_status
         assert termios.tcgetattr(self.slave) == self.saved
 
@@ -183,7 +183,7 @@ def main(server, hs, tui, nvim=None):
                         host.send(
                             (
                                 f"{shlex.quote(nvim)} --clean -n -i NONE"
-                                " -c 'set termguicolors noruler'"
+                                " -c 'set termguicolors noruler guicursor=n-v:block-blinkon0,i:ver25-blinkon0'"
                                 """ -c 'let g:clipboard = "osc52"'"""
                                 " -c 'set clipboard=unnamedplus'"
                                 " -c 'highlight Visual gui=reverse guifg=#123456 guibg=#654321'"
@@ -193,6 +193,19 @@ def main(server, hs, tui, nvim=None):
                         )
                         styled = b"\x1b[0;7;38;2;18;52;86;48;2;101;67;33mSTYL"
                         host.expect(styled)
+                        host.expect(b"\x1b[2 q")
+                        cursor = len(host.output)
+                        host.send(b"\x1b")
+                        host.expect(b"STYLEUNSAVED", start=cursor)
+                        cursor = len(host.output)
+                        host.send(b"i")
+                        host.expect(b"\x1b[6 q", start=cursor)
+                        cursor = len(host.output)
+                        host.send(b"\x1b")
+                        host.expect(b"\x1b[2 q", start=cursor)
+                        cursor = len(host.output)
+                        host.send(b"gv")
+                        host.expect(styled, start=cursor)
                         cursor = len(host.output)
                         win_size(host.slave, 54, 240)
                         host.process.send_signal(signal.SIGWINCH)
@@ -207,7 +220,7 @@ def main(server, hs, tui, nvim=None):
                         host.expect(b"AFTER_CLIPBOARDSTYLEUNSAVED", start=cursor)
                         host.send(b"\x1dd")
                         host.leave(0)
-                    print("hs-tui: real Neovim styling, resize, unsaved buffer, and OSC 52 yank/paste passed")
+                    print("hs-tui: real Neovim cursor mode switches, styling, resize, and clipboard-query regression passed")
                 with Host(tui, env, "-s", "first", "-t", "1") as host:
                     host.expect(b"SIBLING_PID=" + sibling)
                     host.send(b"printf 'SAME_SIBLING_%s=%s\\n' PID \"$$\"\n")

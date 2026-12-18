@@ -721,6 +721,15 @@ fn snapshotColor(color: @import("howl_vt").Terminal.Color) Protocol.Color {
     };
 }
 
+fn snapshotCursor(shape: @import("howl_vt").Terminal.CursorShape) Protocol.CursorShape {
+    return switch (shape) {
+        .block => .block,
+        .underline => .underline,
+        .bar => .bar,
+        .none => .none,
+    };
+}
+
 fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
     const observation = terminal.observation();
     const view = observation.semanticView(0);
@@ -776,6 +785,8 @@ fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
         .cursor_row = view.cursor_row,
         .cursor_col = view.cursor_col,
         .cursor_visible = view.cursor_visible,
+        .cursor_shape = snapshotCursor(view.cursor_shape),
+        .cursor_blink = view.cursor_blink,
         .length = @intCast(bytes.items.len - @sizeOf(Protocol.HeaderBytes)),
     };
     bytes.items[0..@sizeOf(Protocol.HeaderBytes)].* = header.encode();
@@ -1101,7 +1112,7 @@ test "loopback reconnect observes the same child after canonical progress while 
             "--noprofile", "--norc", "-c",
             \\set -eu
             \\/usr/bin/stty -echo
-            \\printf 'before:%s;\033[2;3H界\033[2;6Hé\033[3;1Hend\033[2;7H' "$$"
+            \\printf '\033[5 qbefore:%s;\033[2;3H界\033[2;6Hé\033[3;1Hend\033[2;7H' "$$"
             \\IFS= read -r advance
             \\[[ $advance == advance ]] || exit 90
             \\printf '\033[1;1H\033[2Kafter:%s;\033[2;7H' "$$"
@@ -1363,6 +1374,8 @@ fn receiveSnapshot(loop: *Server, fd: linux.fd_t) !TestSnapshot {
     try std.testing.expectEqual(view.cursor_row, header.cursor_row);
     try std.testing.expectEqual(view.cursor_col, header.cursor_col);
     try std.testing.expectEqual(view.cursor_visible, header.cursor_visible);
+    try std.testing.expectEqual(Protocol.CursorShape.bar, header.cursor_shape);
+    try std.testing.expect(header.cursor_blink);
     try std.testing.expectEqual(@as(u16, 1), header.cursor_row);
     try std.testing.expectEqual(@as(u16, 6), header.cursor_col);
     var cells: Protocol.Cells = .{ .remaining = body };

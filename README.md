@@ -89,7 +89,7 @@ Use **show** for the visible grid. While the alternate screen is active, the
 pinned VT does not expose primary scrollback; the command reports that
 explicitly. This is not raw PTY logging or persistence.
 
-Wire version 10 requires a session name and an ID within it before admitting
+Wire version 11 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
 available to downstream transport clients, but the one-shot **hs** does not
 expose them.
@@ -115,7 +115,9 @@ one literal Ctrl+]. To return, select the same session and terminal again.
 This first host uses the local account-private Unix socket and a foreground
 TTY. It renders the current grid and cursor in a local alternate screen,
 with default, indexed and RGB colours, bold, dim, italic, underline, reverse
-video, and strike. Images, custom palettes, alpha, and interactive scrollback
+video, and strike. The cursor follows the application’s shape, visibility and
+blink intent; detaching restores the local terminal’s configured cursor style.
+Images, custom palettes, alpha, and interactive scrollback
 are out of scope. Style is typed snapshot data, not escape-sequence replay;
 `hs show` remains plain text. Use the same build of all three binaries. The underlying terminal
 outlives the host. Howl App and the **hs** automation CLI stay independent.

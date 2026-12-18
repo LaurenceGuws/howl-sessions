@@ -444,3 +444,11 @@ Home's Howl terminal was 45 by 213; a 4,096-cell cap silently requested only
 styled snapshots remain byte-bounded and one stays in flight per peer.
 Reject an oversized local viewport explicitly before attaching or when
 resizing; leave the terminal running. The expanded admission uses wire v10.
+
+## Carry cursor appearance with the visible snapshot
+
+Wire v11 carries typed block, underline, bar or no cursor, and independent
+visibility and blink. The TUI emits local cursor-style controls only when
+the visible shape or blink changes. Leaving the alternate screen restores
+the local terminal's configured cursor style instead of leaving a remote
+program's setting behind. No terminal queries or raw escape forwarding.
