@@ -242,11 +242,64 @@ def expect_history(tui, env, run, private):
     print("hs-tui: direct styled history, empty history, and alternate-screen key routing passed")
 
 
+def expect_workspace(tui, env, run, sock, private):
+    config_dir = Path(env["XDG_CONFIG_HOME"]) / "howl-sessions"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.lua").write_text(
+        f'return {{servers={{home="unix://{sock}", offline="unix://{Path(private) / "offline.sock"}"}}}}\n'
+    )
+    with Host(tui, env) as host:
+        host.expect(b"No terminal attached")
+        host.expect(b"2. home")
+        host.expect(b"3. offline")
+        host.expect(b"Choose a server number")
+        assert b"\x1b[?1049h" not in host.output
+        host.send(b"3\n")
+        host.expect(b"Server unavailable")
+        cursor = len(host.output)
+        host.send(b"2\n")
+        host.expect(b"No sessions.", start=cursor)
+        host.expect(b"Choose a terminal number", start=cursor)
+        cursor = len(host.output)
+        host.send(b"s picker\n")
+        host.expect(b"  picker", start=cursor)
+        host.expect(b"Choose a terminal number", start=cursor)
+        cursor = len(host.output)
+        host.send(b"t picker\n")
+        host.expect(b"1. picker/1", start=cursor)
+        host.expect(b"Choose a terminal number", start=cursor)
+        host.send(b"1\n")
+        host.expect(b"\x1b[?1049h")
+        host.send(b"printf 'PICKER_%s\\n' LIVE\n")
+        host.expect(b"PICKER_LIVE")
+        cursor = len(host.output)
+        host.send(b"\x1dd")
+        host.expect(b"Choose a terminal number", start=cursor)
+        cursor = len(host.output)
+        host.send(b"b\n")
+        host.expect(b"Choose a server number", start=cursor)
+        host.send(b"q\n")
+        assert host.process.wait(timeout=5) == 0
+        assert termios.tcgetattr(host.slave) == host.saved
+    assert b"PICKER_LIVE" in run("show", "-s", "picker", "-t", "1")
+    run("term", "rm", "-s", "picker", "-t", "1")
+    run("session", "rm", "picker")
+    print("hs-tui: configured picker, offline recovery, direct creation, attachment and detach passed")
+
+
 def main(server, hs, tui, nvim=None, yazi=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
         env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color", INPUTRC="/dev/null")
+        env["XDG_CONFIG_HOME"] = str(Path(private) / "config")
         sock = Path(private) / "howl-sessions" / ".server.sock"
+        with Host(tui, env) as host:
+            host.expect(b"No terminal attached")
+            host.expect(b"Choose a server number")
+            host.send(b"1\n")
+            host.expect(b"Server unavailable")
+            host.send(b"q\n")
+            assert host.process.wait(timeout=5) == 0
         with subprocess.Popen(
             [server, "--terminals", "0", "--", "/usr/bin/bash", "--noprofile", "--norc", "-i"],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -259,6 +312,7 @@ def main(server, hs, tui, nvim=None, yazi=None):
                 def run(*args):
                     return subprocess.check_output([hs, *args], env=env, timeout=5)
                 assert not run("ls").strip()
+                expect_workspace(tui, env, run, sock, private)
                 for name in ("first", "work"):
                     assert run("new", name).strip() == name.encode()
                     assert run("term", "new", "-s", name).strip() == b"1"
@@ -275,6 +329,8 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     host.send(b"\x1dd")
                     host.leave(0)
                 with Host(tui, env) as host:
+                    host.expect(b"Choose a server number")
+                    host.send(b"1\n")
                     host.expect(b"1. first/1")
                     host.expect(b"2. work/1")
                     host.expect(b"Choose a terminal number")
@@ -300,8 +356,11 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     expect_corner(host, 54, 240)
                     win_size(host.slave, 65, 256)
                     host.process.send_signal(signal.SIGWINCH)
-                    host.expect(b"viewport exceeds 16384 cells")
-                    host.leave(1)
+                    cursor = len(host.output)
+                    host.expect(b"Attachment ended: viewport exceeds 16384 cells", start=cursor)
+                    host.expect(b"Choose a terminal number", start=cursor)
+                    host.send(b"q\n")
+                    host.leave(0)
                 with Host(tui, env, "-s", "work", "-t", "1") as host:
                     host.expect(b"EDGE_WITNESS")
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"\n")

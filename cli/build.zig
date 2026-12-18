@@ -29,8 +29,15 @@ pub fn build(b: *std.Build) void {
         .single_threaded = true,
     });
     module.addImport("session_client", client);
-    module.addImport("hopward", b.dependency("hopward", args).module("hopward"));
-    module.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
+    const server_target = b.createModule(.{
+        .root_source_file = b.path("../server/src/ServerTarget.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    server_target.addImport("session_client", client);
+    server_target.addImport("hopward", b.dependency("hopward", args).module("hopward"));
+    server_target.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
+    module.addImport("server_target", server_target);
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
     const cli = b.addExecutable(.{ .name = "hs", .root_module = module });
     const options = b.addOptions();
@@ -41,6 +48,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&cli.step);
     const tests = b.step("test", "Run the standalone CLI smoke checks");
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_target })).step);
     const version_check = b.addRunArtifact(cli);
     version_check.addArg("--version");
     version_check.expectStdOutEqual(b.fmt("hs {s}\n", .{version}));

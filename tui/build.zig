@@ -22,11 +22,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .single_threaded = true,
     });
-    module.addImport("session_client", b.createModule(.{
+    const client = b.createModule(.{
         .root_source_file = b.path("../server/src/Client.zig"),
         .target = target,
         .optimize = optimize,
-    }));
+    });
+    module.addImport("session_client", client);
+    const server_target = b.createModule(.{
+        .root_source_file = b.path("../server/src/ServerTarget.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    server_target.addImport("session_client", client);
+    server_target.addImport("hopward", b.dependency("hopward", args).module("hopward"));
+    server_target.addImport("lua_mod", b.dependency("lua_mod", args).module("lua"));
+    module.addImport("server_target", server_target);
     module.addImport("cli", b.dependency("cli_mod", args).module("cli"));
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);

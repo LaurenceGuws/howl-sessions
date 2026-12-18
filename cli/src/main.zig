@@ -3,7 +3,7 @@ const std = @import("std");
 const cli = @import("cli");
 const build_options = @import("build_options");
 const Connect = @import("Connect.zig");
-const Config = @import("Config.zig");
+const ServerTarget = @import("server_target");
 const Client = @import("session_client");
 const Socket = Client.Socket;
 
@@ -346,7 +346,7 @@ fn runOnServer(init: std.process.Init, call: G.Invocation, out: *std.Io.Writer) 
     };
     const config = if (call.option("config")) |value| value.text else null;
     const ssh_config = if (call.option("ssh-config")) |value| value.text else null;
-    return Connect.run(init, try Config.select(init, selectedServer(call), config), ssh_config, mode, out);
+    return Connect.run(init, try ServerTarget.select(init, selectedServer(call), config), ssh_config, mode, out);
 }
 
 fn localPath(init: std.process.Init) !Socket.Path {
@@ -474,5 +474,5 @@ noinline fn complete(argv: []const []const u8, prefix: []const u8, scratch: []cl
 }
 
 test {
-    std.testing.refAllDecls(@import("Config.zig"));
+    std.testing.refAllDecls(ServerTarget);
 }

@@ -177,6 +177,24 @@ output: ?[]u8 = null,
 output_sent: usize = 0,
 drain_until: ?Socket.Deadline = null,
 
+/// Explains attachment failures after the local TTY has been restored.
+// zig-audit: acknowledge anyerror
+// reason: The presentation boundary reports both transport and TTY errors without changing their sets.
+pub fn failureMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.LocalViewportTooLarge => std.fmt.comptimePrint("viewport exceeds {d} cells or {d} rows/columns; shrink the local terminal and reattach", .{ Protocol.max_cells, Protocol.max_axis }),
+        error.TerminalMissing => "that terminal no longer exists; open the picker again",
+        error.PasteDisabled => "paste not sent: the application has not enabled bracketed paste",
+        error.PasteTooLarge => std.fmt.comptimePrint("paste not sent: text exceeds {d} bytes", .{Protocol.Paste.max_bytes}),
+        error.InvalidPaste => "paste not sent: expected UTF-8 text without control keys",
+        error.IncompletePaste => "paste not sent: incomplete bracketed paste",
+        error.HistoryUnavailable => "history is only available on a private Unix attachment",
+        error.HistoryTimedOut => "history view did not arrive in time; the terminal may still be running",
+        error.ControlOutcomeUnknown => "input or resize receipt missing; inspect the terminal before retrying",
+        else => @errorName(err),
+    };
+}
+
 /// Refuses background jobs instead of changing the shell's terminal state.
 pub fn requireForeground(fd: linux.fd_t) !void {
     var group: linux.pid_t = undefined;

@@ -138,9 +138,14 @@ pub fn manage(path: Socket.Path, stop: bool, deadline: Socket.Deadline) !void {
 
 /// Sends one local mutation and refuses to infer success from disconnect.
 pub fn change(path: Socket.Path, request: Protocol.Change, deadline: Socket.Deadline) !Protocol.Change.Result {
-    const bytes = try request.encode();
     const fd = try connect(.{ .unix = path }, deadline);
     defer Socket.close(fd);
+    return changeOnStream(fd, request, deadline);
+}
+
+/// Sends one mutation over a caller-owned stream to a management listener.
+pub fn changeOnStream(fd: linux.fd_t, request: Protocol.Change, deadline: Socket.Deadline) !Protocol.Change.Result {
+    const bytes = try request.encode();
     try writeAll(fd, deadline, &bytes);
     var receipt: Protocol.Change.Result.Frame = undefined;
     readAll(fd, deadline, &receipt) catch return error.ChangeOutcomeUnknown;

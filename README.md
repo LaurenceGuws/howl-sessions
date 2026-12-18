@@ -96,24 +96,26 @@ expose them.
 
 ## Interactive Linux host
 
-Start the foreground server and create a terminal from a shell:
+Run `hs-tui` to open the unattached picker, even if no server is running.
+It offers the default local socket and the named entries from the same
+Lua server catalog as `hs`. You can override that file with `--config PATH`.
+Only selecting a server opens a connection. If it is unreachable, choose
+another one or retry it explicitly.
 
-    ./zig-out/bin/howl-session-server
-    # In a second local terminal:
-    ./zig-out/bin/hs new work
-    ./zig-out/bin/hs term new -s work
-    ./zig-out/bin/hs-tui
+On a running management-enabled private Unix server, enter `s work` to
+create a session, then `t work` to open a terminal in it. Select a terminal
+number to attach; `b` returns to the server picker. No commands invoke
+the CLI. A selector pair like **hs-tui -s work -t 1** still attaches directly
+to the default local server and skips the picker.
 
-Choose a number from the list, or use **hs-tui -s work -t 1** to skip the
-picker. Type normally and resize your local window. The virtual terminal
-uses the full local grid up to 16,384 cells and 512 rows or columns.
-Above that limit the TUI exits with an explanation without stopping the
-session; shrink the window and reattach. Press **Ctrl+]**, then
-**d**, to detach without ending the shell. Press **Ctrl+]** twice to send
-one literal Ctrl+]. To return, select the same session and terminal again.
+Type normally and resize your local window. The virtual terminal uses the
+full local grid up to 16,384 cells and 512 rows or columns. Above that limit
+the attachment ends without stopping the terminal; shrink and reattach.
+Press **Ctrl+]**, then **d**, to detach without ending the shell. The picker
+returns to the selected server; a direct attachment exits. Press
+**Ctrl+]** twice to send one literal Ctrl+].
 
-This first host uses the local account-private Unix socket and a foreground
-TTY. It renders the current grid and cursor in a local alternate screen,
+The interactive host requires a foreground TTY. It renders the current grid and cursor in a local alternate screen,
 with default, indexed and RGB colours, bold, dim, italic, underline, reverse
 video, and strike. The cursor follows the application’s shape, visibility and
 blink intent; detaching restores the local terminal’s configured cursor style.
