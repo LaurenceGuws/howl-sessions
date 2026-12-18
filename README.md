@@ -89,7 +89,7 @@ Use **show** for the visible grid. While the alternate screen is active, the
 pinned VT does not expose primary scrollback; the command reports that
 explicitly. This is not raw PTY logging or persistence.
 
-Wire version 12 requires a session name and an ID within it before admitting
+Wire version 13 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
 available to downstream transport clients, but the one-shot **hs** does not
 expose them.
@@ -122,7 +122,11 @@ UTF-8 paste is sent as one request, up to 4,084 bytes, and admitted only
 when the target application has bracketed paste enabled. Oversized or
 refused paste is not sent as keystrokes; the terminal stays alive.
 
-Images, custom palettes, alpha, and interactive scrollback
+Press Ctrl+] then s for history, Page Up/Down to browse, and Escape to
+return to live output. A page is frozen until you navigate; the child
+continues running. Browsing never sends those keys to the child. The
+alternate screen exposes no primary history. The CLI's plain-text
+scrollback command remains separate. Images, custom palettes, and alpha
 are out of scope. Style is typed snapshot data, not escape-sequence replay;
 `hs show` remains plain text. Use the same build of all three binaries. The underlying terminal
 outlives the host. Howl App and the **hs** automation CLI stay independent.

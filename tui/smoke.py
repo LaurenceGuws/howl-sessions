@@ -163,6 +163,62 @@ def expect_hangup_cleanup(server, hs, env, sock):
     print("Sessions: real foreground PTY hangup reaps its child and leaves the same pathname reusable")
 
 
+def expect_history(tui, env, run, private):
+    assert run("session", "new", "history").strip() == b"history"
+    assert run("term", "new", "-s", "history").strip() == b"1"
+    gate = Path(private) / "print-gate"
+    done = Path(private) / "print-done"
+    with Host(tui, env, "-s", "history", "-t", "1") as host:
+        host.expect(b"\x1b[?1049h")
+        host.send((
+            "for n in {1..120}; do printf '\\033[31mHISTORY-%03d\\033[0m\\n' \"$n\"; done; "
+            f"(while [[ ! -e {shlex.quote(str(gate))} ]]; do sleep .02; done; "
+            f"printf 'LIVE_%s_HISTORY\\n' AFTER; : > {shlex.quote(str(done))}) &\n"
+        ).encode())
+        host.expect(b"\x1b[0;38;5;1mHISTORY-120")
+        cursor = len(host.output)
+        host.send(b"\x1ds")
+        host.expect(b"\x1b[0;38;5;1mHISTORY-040", start=cursor)
+        host.expect(b"History | 44 rows back", start=cursor)
+        cursor = len(host.output)
+        host.send(b"\x1b[5~")
+        oldest = host.expect(re.compile(rb"History \| ([0-9]+) rows back"), start=cursor)
+        older = int(oldest.group(1))
+        assert older > 44
+        cursor = len(host.output)
+        host.send(b"\x1b[6~")
+        host.expect(f"History | {older - 44} rows back".encode(), start=cursor)
+        host.send(b"DO_NOT_SEND")
+        gate.touch()
+        deadline = time.monotonic() + 3
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert done.exists(), "child output stalled while browsing"
+        # Drain any last bytes of the staged history page, not live output.
+        grace = time.monotonic() + 0.15
+        while (remaining := grace - time.monotonic()) > 0 and select.select([host.master], [], [], remaining)[0]:
+            host.output.extend(os.read(host.master, 8192))
+        previous = len(host.output)
+        assert b"LIVE_AFTER_HISTORY" not in host.output
+        host.send(b"\x1b")
+        host.expect(b"LIVE_AFTER_HISTORY", start=previous)
+        host.send(b"printf 'KEYS_%s\\n' LIVE\n")
+        host.expect(b"KEYS_LIVE")
+        assert b"DO_NOT_SEND" not in host.output
+        host.send(b"printf '\\033[?1049hALT_%s' ONLY\n")
+        host.expect(b"ALT_ONLY")
+        cursor = len(host.output)
+        host.send(b"\x1ds")
+        host.expect(b"History | 0 rows back", start=cursor)
+        assert b"HISTORY-040" not in host.output[cursor:]
+        cursor = len(host.output)
+        host.send(b"\x1b")
+        host.expect(b"ALT_ONLY", start=cursor)
+        host.send(b"\x1dd")
+        host.leave(0)
+    print("hs-tui: styled frozen history, page navigation, live PTY output and alternate-screen isolation passed")
+
+
 def main(server, hs, tui, nvim=None, yazi=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
@@ -316,6 +372,7 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     host.send(b"\x1dd")
                     host.leave(0)
                 expect_paste(tui, env, run, private)
+                expect_history(tui, env, run, private)
                 assert b"stop accepted" in run("stop")
                 assert service.wait(timeout=5) == 0
             finally:

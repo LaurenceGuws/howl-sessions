@@ -41,6 +41,9 @@ const Peer = struct {
     drive_receipt_sent: usize = 0,
     drive_receipt_until: ?Socket.Deadline = null,
     revision: u64 = 0,
+    source_revision: u64 = 0,
+    history_offset: u16 = 0,
+    view_changed: bool = false,
     sent: usize = 0,
 };
 
@@ -85,7 +88,7 @@ const Session = struct {
             if (!self.terminal.output_closed) return null;
             if (self.peer) |peer| {
                 if (peer.watch and (peer.drive_receipt or peer.phase != .watch_idle or
-                    peer.revision != self.terminal.observation().semanticSequence())) return null;
+                    peer.source_revision != self.terminal.observation().semanticSequence())) return null;
             }
             return result;
         }
@@ -291,7 +294,12 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
             if (try entry.input.turn(entry.terminal, self.allocator)) |limit|
                 wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
             if (entry.peer) |*peer| {
-                if (peer.phase == .watch_idle and peer.revision != entry.terminal.observation().semanticSequence())
+                if (peer.history_offset != 0 and entry.terminal.child_exit != null and entry.terminal.output_closed) {
+                    peer.history_offset = 0;
+                    peer.view_changed = true;
+                }
+                if (peer.phase == .watch_idle and (peer.view_changed or (peer.history_offset == 0 and
+                    peer.source_revision != entry.terminal.observation().semanticSequence())))
                     try self.queueSnapshot(entry, peer);
             }
             if (entry.peer) |*peer| {
@@ -730,9 +738,9 @@ fn snapshotCursor(shape: @import("howl_vt").Terminal.CursorShape) Protocol.Curso
     };
 }
 
-fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
+fn snapshot(self: *Server, terminal: *const Terminal, peer: *const Peer, revision: u64) ![]u8 {
     const observation = terminal.observation();
-    const view = observation.semanticView(0);
+    const view = observation.semanticView(peer.history_offset);
     const count = try Protocol.gridCellCount(view.rows, view.cols);
     var bytes = try std.ArrayList(u8).initCapacity(self.allocator, @sizeOf(Protocol.HeaderBytes) + count * 2);
     errdefer bytes.deinit(self.allocator);
@@ -778,15 +786,17 @@ fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
         }
     };
     const header: Protocol.Header = .{
-        .attachment = attachment,
-        .revision = observation.semanticSequence(),
+        .attachment = peer.attachment,
+        .revision = revision,
         .rows = view.rows,
         .cols = view.cols,
         .cursor_row = view.cursor_row,
         .cursor_col = view.cursor_col,
-        .cursor_visible = view.cursor_visible,
+        .cursor_visible = peer.history_offset == 0 and view.cursor_visible,
         .cursor_shape = snapshotCursor(view.cursor_shape),
         .cursor_blink = view.cursor_blink,
+        .history_view = peer.history_offset != 0,
+        .history_offset = @intCast(view.history_offset),
         .length = @intCast(bytes.items.len - @sizeOf(Protocol.HeaderBytes)),
     };
     bytes.items[0..@sizeOf(Protocol.HeaderBytes)].* = header.encode();
@@ -795,11 +805,15 @@ fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
 
 fn queueSnapshot(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
     peer.deadline = try Socket.Deadline.start(turn_ms);
-    peer.frame = self.snapshot(entry.terminal, peer.attachment) catch {
+    const source = entry.terminal.observation().semanticSequence();
+    const revision = @max(source, peer.revision +| 1);
+    peer.frame = self.snapshot(entry.terminal, peer, revision) catch {
         entry.detach(self.allocator);
         return;
     };
-    peer.revision = entry.terminal.observation().semanticSequence();
+    peer.revision = revision;
+    peer.source_revision = source;
+    peer.view_changed = false;
     peer.phase = .snapshot;
 }
 
@@ -867,7 +881,7 @@ fn readPeer(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
                 entry.detach(self.allocator);
                 return;
             };
-            if (request.kind == .paste) {
+            if (request.kind == .paste or request.kind == .view) {
                 entry.detach(self.allocator);
                 return;
             }
@@ -915,7 +929,7 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             peer.drive_read = if (std.mem.eql(u8, buffer, &Protocol.seen_tag))
                 .seen
             else if (std.mem.eql(u8, buffer, &Protocol.input_tag) or std.mem.eql(u8, buffer, &Protocol.resize_tag) or
-                std.mem.eql(u8, buffer, &Protocol.paste_tag))
+                std.mem.eql(u8, buffer, &Protocol.paste_tag) or std.mem.eql(u8, buffer, &Protocol.ViewOffset.tag))
                 .control_header
             else {
                 entry.detach(self.allocator);
@@ -943,7 +957,16 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
         },
         .control_body => {
             peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
-            peer.result = applyControl(entry, peer.kind, buffer).encode(peer.attachment);
+            const result: Protocol.ControlResult = if (peer.kind == .view) view: {
+                if (self.listener.endpoint != .unix) break :view .history_unavailable;
+                peer.history_offset = @min(Protocol.Scrollback.max_lines, std.mem.readInt(u16, buffer[0..2], .big));
+                peer.view_changed = true;
+                break :view .accepted;
+            } else if (peer.history_offset != 0)
+                .history_unavailable
+            else
+                applyControl(entry, peer.kind, buffer);
+            peer.result = result.encode(peer.attachment);
             peer.drive_receipt = true;
             peer.drive_receipt_sent = 0;
             resetDriveRead(peer);
@@ -993,6 +1016,7 @@ fn applyControl(entry: *Session.Entry, kind: Protocol.Request.Kind, buffer: []co
             break :blk .accepted;
         },
         .resize => resize(entry.terminal, Protocol.Size.decode(buffer[0..@sizeOf(Protocol.Size.Bytes)])),
+        .view => .history_unavailable,
     };
 }
 

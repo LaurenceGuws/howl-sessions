@@ -1,7 +1,7 @@
 //! Bounded terminal snapshots. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 12;
+const version: u8 = 13;
 
 /// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
@@ -396,8 +396,8 @@ pub const max_cluster_bytes = 96;
 const max_cell_bytes = 1 + max_cluster_bytes + @sizeOf(Style.Bytes);
 // One worst-case body (1,753,088 bytes) per outstanding snapshot.
 const max_body = max_cells * max_cell_bytes;
-/// Tag, identity, revision, length, geometry and cursor.
-pub const HeaderBytes = [33]u8;
+/// Tag, identity, revision, length, geometry, cursor and history offset.
+pub const HeaderBytes = [35]u8;
 
 /// Bound for one raw terminal input submission.
 pub const max_input_bytes = 4096;
@@ -426,6 +426,14 @@ pub const Paste = struct {
 };
 /// Identifies a complete paste request on a duplex attachment.
 pub const paste_tag = [4]u8{ 'H', 'S', version, 23 };
+/// Selects a frozen history offset on a duplex Unix attachment. Zero is live.
+pub const ViewOffset = struct {
+    /// Identifies a private history viewport request.
+    pub const tag = [4]u8{ 'H', 'S', version, 24 };
+    /// Big-endian row offset from the latest retained output.
+    pub const Bytes = [2]u8;
+};
+
 /// Identifies a resize request on an attachment.
 pub const resize_tag = [4]u8{ 'H', 'S', version, 5 };
 /// Identifies a control receipt on an attachment.
@@ -442,7 +450,7 @@ pub const Request = struct {
     length: u16,
 
     /// Control kinds sharing a bounded, attachment-fenced envelope.
-    pub const Kind = enum { input, resize, paste };
+    pub const Kind = enum { input, resize, paste, view };
 
     /// Encodes a header before the payload; it never copies the payload.
     pub fn encode(self: Request) RequestBytes {
@@ -451,6 +459,7 @@ pub const Request = struct {
             .input => input_tag,
             .resize => resize_tag,
             .paste => paste_tag,
+            .view => ViewOffset.tag,
         };
         std.mem.writeInt(u64, bytes[4..12], self.attachment, .big);
         std.mem.writeInt(u16, bytes[12..14], self.length, .big);
@@ -465,6 +474,8 @@ pub const Request = struct {
             .resize
         else if (std.mem.eql(u8, bytes[0..4], &paste_tag))
             .paste
+        else if (std.mem.eql(u8, bytes[0..4], &ViewOffset.tag))
+            .view
         else
             return error.InvalidRequestFrame;
         const id = std.mem.readInt(u64, bytes[4..12], .big);
@@ -474,6 +485,7 @@ pub const Request = struct {
             .input => if (length == 0 or length > max_input_bytes) return error.InvalidRequestFrame,
             .resize => if (length != @sizeOf(Size.Bytes)) return error.InvalidRequestFrame,
             .paste => if (length == 0 or length > Paste.max_bytes) return error.InvalidRequestFrame,
+            .view => if (length != @sizeOf(ViewOffset.Bytes)) return error.InvalidRequestFrame,
         }
         return .{ .kind = kind, .attachment = id, .length = length };
     }
@@ -510,6 +522,7 @@ pub const ControlResult = enum(u8) {
     failed = 4,
     paste_disabled = 5,
     invalid_paste = 6,
+    history_unavailable = 7,
 
     /// Encodes the admission outcome for exactly one attachment.
     pub fn encode(self: ControlResult, attachment: u64) ResultBytes {
@@ -533,6 +546,7 @@ pub const ControlResult = enum(u8) {
             4 => .failed,
             5 => .paste_disabled,
             6 => .invalid_paste,
+            7 => .history_unavailable,
             else => error.InvalidControlResult,
         };
     }
@@ -605,7 +619,7 @@ test "snapshot cursor flags preserve visibility, shape and blink independently" 
             };
             var bytes = header.encode();
             try std.testing.expectEqual(header, try Header.decode(&bytes));
-            bytes[32] |= 16;
+            bytes[32] |= 32;
             try std.testing.expectError(error.InvalidSnapshot, Header.decode(&bytes));
         }
     }
@@ -667,6 +681,8 @@ pub const Header = struct {
     cursor_visible: bool,
     cursor_shape: CursorShape = .block,
     cursor_blink: bool = true,
+    history_view: bool = false,
+    history_offset: u16 = 0,
     length: u32,
 
     /// Encodes big-endian fields without exposing the Zig struct layout.
@@ -683,13 +699,15 @@ pub const Header = struct {
         // Low bit is visibility, then two bits of shape, then blink.
         bytes[32] = @as(u8, @intFromBool(self.cursor_visible)) |
             (@as(u8, @backingInt(self.cursor_shape)) << 1) |
-            (@as(u8, @intFromBool(self.cursor_blink)) << 3);
+            (@as(u8, @intFromBool(self.cursor_blink)) << 3) |
+            (@as(u8, @intFromBool(self.history_view)) << 4);
+        std.mem.writeInt(u16, bytes[33..35], self.history_offset, .big);
         return bytes;
     }
 
     /// Decodes and checks the entire header before a payload can be allocated.
     pub fn decode(bytes: *const HeaderBytes) !Header {
-        if (!std.mem.eql(u8, bytes[0..4], &snapshot_tag) or bytes[32] & 0xf0 != 0) return error.InvalidSnapshot;
+        if (!std.mem.eql(u8, bytes[0..4], &snapshot_tag) or bytes[32] & 0xe0 != 0) return error.InvalidSnapshot;
         const header: Header = .{
             .attachment = std.mem.readInt(u64, bytes[4..12], .big),
             .revision = std.mem.readInt(u64, bytes[12..20], .big),
@@ -701,10 +719,15 @@ pub const Header = struct {
             .cursor_visible = bytes[32] & 1 != 0,
             .cursor_shape = @fromBackingInt(@as(u2, @truncate(bytes[32] >> 1))),
             .cursor_blink = bytes[32] & 8 != 0,
+            .history_view = bytes[32] & 16 != 0,
+            .history_offset = std.mem.readInt(u16, bytes[33..35], .big),
         };
         const count = try gridCellCount(header.rows, header.cols);
         if (header.attachment == 0 or header.cursor_row >= header.rows or header.cursor_col >= header.cols or
-            header.length < count or header.length > count * max_cell_bytes) return error.InvalidSnapshot;
+            header.length < count or header.length > count * max_cell_bytes or
+            header.history_offset > Scrollback.max_lines or
+            (!header.history_view and header.history_offset != 0) or
+            (header.history_view and header.cursor_visible)) return error.InvalidSnapshot;
         return header;
     }
 

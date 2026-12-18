@@ -479,3 +479,13 @@ outer PTY follows the same server cleanup as SIGINT and SIGTERM, stops owned
 children, and unlinks only the exact bound Unix node. Startup still refuses
 to adopt or replace an existing pathname, live or stale. The wire is
 unchanged.
+
+## Make interactive history a read-only viewport
+
+Ctrl+] s selects a styled VT history page; Page Up/Down request another
+page and Escape resumes live output. Positive offsets freeze delivery until
+another view request, without pausing the PTY or retaining a second
+transcript. Offsets clamp to retained primary rows and alternate screens
+expose none. View frames reuse the one outstanding snapshot credit and
+sequence independently of canonical VT revisions. This is a private Unix
+duplex operation. The automation text dump is unchanged. Wire v13.

@@ -13,6 +13,7 @@ const command: G.Command = .{
     .description = "Choose and drive a terminal on the local Howl Sessions server",
     .action = .open,
     .delimiter = .forbidden,
+    .examples = &.{ "hs-tui", "hs-tui -s work -t 1", "In a terminal: Ctrl+] then s for history; PgUp/PgDn to browse; Esc to return" },
     .options = &.{
         .{ .name = "session", .short = 's', .kind = .text, .value_name = "NAME", .description = "Choose a named session without the picker; requires -t" },
         .{ .name = "terminal", .short = 't', .kind = .unsigned, .value_name = "ID", .description = "Stable terminal ID in that session; requires -s" },
@@ -84,6 +85,8 @@ pub fn main(init: std.process.Init) !u8 {
                     error.PasteTooLarge => std.fmt.comptimePrint("paste not sent: text exceeds {d} bytes", .{Client.Protocol.Paste.max_bytes}),
                     error.InvalidPaste => "paste not sent: expected UTF-8 text without control keys",
                     error.IncompletePaste => "paste not sent: incomplete bracketed paste",
+                    error.HistoryUnavailable => "history is only available on a private Unix attachment",
+                    error.HistoryTimedOut => "history view did not arrive in time; the terminal may still be running",
                     error.ControlOutcomeUnknown => "input or resize receipt missing; inspect the terminal before retrying",
                     error.DriveInterrupted => return 130,
                     else => @errorName(err),

@@ -223,7 +223,7 @@ fn control(fd: linux.fd_t, deadline: Socket.Deadline, attachment: u64, kind: Pro
         .busy => return error.TerminalBusy,
         .closed => return error.ChildClosed,
         .invalid_size => return error.InvalidTerminalSize,
-        .failed, .paste_disabled, .invalid_paste => return error.ControlFailed,
+        .failed, .paste_disabled, .invalid_paste, .history_unavailable => return error.ControlFailed,
     }
 }
 
