@@ -74,9 +74,8 @@ const Tty = struct {
             else => return error.TtySizeReadFailed,
         };
         if (geometry.row == 0 or geometry.col == 0) return null;
-        const cols = @min(geometry.col, Protocol.max_axis);
-        const rows = @min(geometry.row, Protocol.max_axis, @as(u16, Protocol.max_cells) / @as(u16, cols));
-        return .{ .rows = rows, .cols = cols };
+        if (Protocol.gridCellCount(geometry.row, geometry.col)) |_| {} else |_| return error.LocalViewportTooLarge;
+        return .{ .rows = geometry.row, .cols = geometry.col };
     }
 
     fn set(fd: linux.fd_t, attributes: *const linux.termios) !void {
@@ -178,10 +177,11 @@ pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, te
     }, 0);
     defer Socket.close(display);
     try requireForeground(display);
+    const size = try Tty.size(display);
     const deadline = try Socket.Deadline.start(turn_ms);
     try Client.startDrive(fd, session, terminal, deadline);
     const tty = try Tty.open(display);
-    var drive: Drive = .{ .allocator = allocator, .socket = fd, .display = display, .read_until = deadline, .tty = tty };
+    var drive: Drive = .{ .allocator = allocator, .socket = fd, .display = display, .read_until = deadline, .tty = tty, .desired_size = size };
     defer {
         if (drive.body) |buffer| allocator.free(buffer);
         if (drive.output) |buffer| allocator.free(buffer);
@@ -193,7 +193,6 @@ pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, te
     try result;
 }
 fn pump(self: *Drive, fd: linux.fd_t) !void {
-    self.desired_size = try Tty.size(fd);
     while ((self.socket_open or self.output != null) and !(self.detaching and self.control_until == null))
         try self.step(fd);
     if (self.control_until != null) return error.ControlOutcomeUnknown;

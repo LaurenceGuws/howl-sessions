@@ -1,7 +1,7 @@
 //! Bounded terminal snapshots. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 9;
+const version: u8 = 10;
 
 /// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
@@ -387,13 +387,14 @@ test "watch receipts cannot acknowledge another attachment or revision" {
     try std.testing.expect(!(Seen{ .attachment = 7, .revision = 12 }).matches(&bytes));
 }
 
-/// Limits for the first full-view protocol.
+/// Maximum rows or columns in a terminal grid.
 pub const max_axis = 512;
 /// Limits retained and encoded work per snapshot.
-pub const max_cells = 4096;
+pub const max_cells = 16 * 1024;
 /// At most 24 UTF-8 scalars in a VT cell.
 pub const max_cluster_bytes = 96;
 const max_cell_bytes = 1 + max_cluster_bytes + @sizeOf(Style.Bytes);
+// One worst-case body (1,753,088 bytes) per outstanding snapshot.
 const max_body = max_cells * max_cell_bytes;
 /// Tag, identity, revision, length, geometry and cursor.
 pub const HeaderBytes = [33]u8;
@@ -543,6 +544,15 @@ test "cells reject controls, truncated clusters and trailing cells" {
     try std.testing.expectError(error.InvalidSnapshot, validate(geometry, "\x00\x00\x00\x00"));
     var cells = Cells{ .remaining = "\x04abc" };
     try std.testing.expectError(error.InvalidSnapshot, cells.next());
+}
+
+test "admit the full Howl grid without removing the cell or byte bound" {
+    try std.testing.expectEqual(@as(usize, 45 * 213), try gridCellCount(45, 213));
+    try std.testing.expectEqual(@as(usize, max_cells), try gridCellCount(64, 256));
+    try std.testing.expectError(error.InvalidSnapshot, gridCellCount(65, 256));
+    try std.testing.expectError(error.InvalidSnapshot, gridCellCount(1, max_axis + 1));
+    const size = (Size{ .rows = 45, .cols = 213 }).encode();
+    try std.testing.expectEqual(Size{ .rows = 45, .cols = 213 }, Size.decode(&size));
 }
 
 test "styles are bounded and validated without changing plain-text output" {

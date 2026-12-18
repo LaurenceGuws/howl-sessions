@@ -89,7 +89,7 @@ Use **show** for the visible grid. While the alternate screen is active, the
 pinned VT does not expose primary scrollback; the command reports that
 explicitly. This is not raw PTY logging or persistence.
 
-Wire version 9 requires a session name and an ID within it before admitting
+Wire version 10 requires a session name and an ID within it before admitting
 an attachment or any mutation. The bounded server watch/duplex paths remain
 available to downstream transport clients, but the one-shot **hs** does not
 expose them.
@@ -105,7 +105,10 @@ Start the foreground server and create a terminal from a shell:
     ./zig-out/bin/hs-tui
 
 Choose a number from the list, or use **hs-tui -s work -t 1** to skip the
-picker. Type normally and resize your local window. Press **Ctrl+]**, then
+picker. Type normally and resize your local window. The virtual terminal
+uses the full local grid up to 16,384 cells and 512 rows or columns.
+Above that limit the TUI exits with an explanation without stopping the
+session; shrink the window and reattach. Press **Ctrl+]**, then
 **d**, to detach without ending the shell. Press **Ctrl+]** twice to send
 one literal Ctrl+]. To return, select the same session and terminal again.
 

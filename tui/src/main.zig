@@ -76,6 +76,7 @@ pub fn main(init: std.process.Init) !u8 {
             open(init, direct) catch |err| {
                 try report(init, switch (err) {
                     error.TtyRequired, error.TtyNotForeground => "this host requires a foreground controlling terminal",
+                    error.LocalViewportTooLarge => std.fmt.comptimePrint("viewport exceeds {d} cells or {d} rows/columns; shrink the local terminal and reattach", .{ Client.Protocol.max_cells, Client.Protocol.max_axis }),
                     error.LocalServerUnavailable, error.ConnectFailed => "local private server is not available; start howl-session-server first",
                     error.RuntimeDirectoryRequired => "XDG_RUNTIME_DIR must name your private runtime directory",
                     error.TerminalMissing => "that terminal no longer exists; open the picker again",

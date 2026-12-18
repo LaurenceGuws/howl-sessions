@@ -20,9 +20,9 @@ def win_size(fd, rows, cols):
 
 
 class Host:
-    def __init__(self, binary, env, *args):
+    def __init__(self, binary, env, *args, size=(45, 213)):
         self.master, self.slave = os.openpty()
-        win_size(self.slave, 26, 90)
+        win_size(self.slave, *size)
         self.saved = termios.tcgetattr(self.slave)
         self.output = bytearray()
         try:
@@ -90,6 +90,12 @@ def expect_screen_cells(host, rows, cols):
     host.expect(f"SCREEN_CELLS={rows};{cols}".encode(), start=start)
 
 
+def expect_corner(host, rows, cols):
+    start = len(host.output)
+    host.send(f"printf '\\033[2J\\033[{rows};{cols - 11}HEDGE_%s\\033[1;1H' WITNESS\n".encode())
+    host.expect(f"\x1b[{rows};1H".encode() + b" " * (cols - 12) + b"EDGE_WITNESS", start=start)
+
+
 def main(server, hs, tui, nvim=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
@@ -111,6 +117,11 @@ def main(server, hs, tui, nvim=None):
                     assert run("new", name).strip() == name.encode()
                     assert run("term", "new", "-s", name).strip() == b"1"
                 pid_pattern = re.compile(rb"LOCAL_HOST_PID=([0-9]+)")
+                with Host(tui, env, "-s", "work", "-t", "1", size=(65, 256)) as host:
+                    host.expect(b"viewport exceeds 16384 cells")
+                    assert host.process.wait(timeout=5) == 1
+                    assert b"\x1b[?1049h" not in host.output
+                    assert termios.tcgetattr(host.slave) == host.saved
                 with Host(tui, env, "-s", "first", "-t", "1") as host:
                     host.expect(b"\x1b[?1049h")
                     host.send(b"printf 'SIBLING_%s=%s\\n' PID \"$$\"\n")
@@ -125,8 +136,9 @@ def main(server, hs, tui, nvim=None):
                     host.expect(b"\x1b[?1049h")
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
                     pid = host.expect(pid_pattern).group(1)
-                    host.expect(b"26 90")
-                    expect_screen_cells(host, 26, 90)
+                    host.expect(b"45 213")
+                    expect_screen_cells(host, 45, 213)
+                    expect_corner(host, 45, 213)
                     host.send(b"bind 'set bell-style audible'; printf 'READLINE_%s\\n' READY\n")
                     host.expect(b"READLINE_READY")
                     host.send(b"\x7f" * 40)
@@ -134,11 +146,20 @@ def main(server, hs, tui, nvim=None):
                     host.expect(b"AFTER_BELLS_READY")
                     host.send(b"printf '\\033[0;7;38;5;42;48;2;18;52;86mSTYLE_%s \\033[0m\\n' READY\n")
                     host.expect(b"\x1b[0;7;38;5;42;48;2;18;52;86mSTYLE_READY ")
-                    win_size(host.slave, 30, 100)
+                    win_size(host.slave, 54, 240)
                     host.process.send_signal(signal.SIGWINCH)
                     host.send(b"stty size\n")
-                    host.expect(b"30 100")
-                    expect_screen_cells(host, 30, 100)
+                    host.expect(b"54 240")
+                    expect_screen_cells(host, 54, 240)
+                    expect_corner(host, 54, 240)
+                    win_size(host.slave, 65, 256)
+                    host.process.send_signal(signal.SIGWINCH)
+                    host.expect(b"viewport exceeds 16384 cells")
+                    host.leave(1)
+                with Host(tui, env, "-s", "work", "-t", "1") as host:
+                    host.expect(b"EDGE_WITNESS")
+                    host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"\n")
+                    host.expect(b"LOCAL_HOST_PID=" + pid)
                     host.send(b"\x1d")
                     host.send(b"d")
                     host.leave(0)
@@ -173,9 +194,9 @@ def main(server, hs, tui, nvim=None):
                         styled = b"\x1b[0;7;38;2;18;52;86;48;2;101;67;33mSTYL"
                         host.expect(styled)
                         cursor = len(host.output)
-                        win_size(host.slave, 30, 100)
+                        win_size(host.slave, 54, 240)
                         host.process.send_signal(signal.SIGWINCH)
-                        host.expect(b"\x1b[30;1H", start=cursor)
+                        host.expect(b"\x1b[54;1H", start=cursor)
                         host.send(b"\x1dd")
                         host.leave(0)
                     with Host(tui, env, "-s", "work", "-t", "1") as host:
@@ -203,7 +224,7 @@ def main(server, hs, tui, nvim=None):
                     except subprocess.TimeoutExpired:
                         service.kill()
                         service.wait(timeout=3)
-    print("hs-tui: picker, scoped input, Readline bells, geometry queries, sibling survival, real SIGWINCH, detach/rejoin, and TTY restoration passed")
+    print("hs-tui: picker, scoped input, Readline bells, full-grid edges and resize, explicit oversized viewport refusal, sibling survival, detach/rejoin, and TTY restoration passed")
 
 
 if __name__ == "__main__":

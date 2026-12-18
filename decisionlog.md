@@ -436,3 +436,11 @@ Sessions and terminals each offer a discoverable ls alongside their other
 commands. Keep the existing top-level session shortcuts, but retire the
 overloaded ls -s form in favour of term ls -s NAME. Both inventory commands
 keep named-server selection, output format and the existing wire.
+
+## Admit the full measured Howl terminal grid
+
+Home's Howl terminal was 45 by 213; a 4,096-cell cap silently requested only
+19 rows. Admit 16,384 cells with the existing 512-cell axis limit. Full
+styled snapshots remain byte-bounded and one stays in flight per peer.
+Reject an oversized local viewport explicitly before attaching or when
+resizing; leave the terminal running. The expanded admission uses wire v10.
