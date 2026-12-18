@@ -471,3 +471,11 @@ the local paste reporting we enabled on exit, and never replay a request
 with a lost receipt.
 Wire v12 adds a duplex paste action; the automation CLI's literal send is
 unchanged.
+
+## Clean up the foreground listener on controlling-terminal hangup
+
+Register SIGHUP with the existing shutdown pipe before binding. Closing the
+outer PTY follows the same server cleanup as SIGINT and SIGTERM, stops owned
+children, and unlinks only the exact bound Unix node. Startup still refuses
+to adopt or replace an existing pathname, live or stale. The wire is
+unchanged.

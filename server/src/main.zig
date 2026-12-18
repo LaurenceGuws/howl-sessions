@@ -114,11 +114,12 @@ fn serve(init: std.process.Init, config_path: ?[]const u8, name: ?[]const u8, ca
     // Only the Unix endpoint authenticates the account. TCP stays a loopback development transport.
     if (endpoint == .tcp and endpoint.tcp.bytes[0] != 127) return error.ExternalBindRequiresPeerAuthentication;
 
+    // Catch foreground hangup before creating a pathname we have to unlink.
+    var shutdown = try Shutdown.open();
+    defer shutdown.deinit();
     var listener = try Server.openListener(endpoint);
     var transferred = false;
     defer if (!transferred) listener.deinit();
-    var shutdown = try Shutdown.open();
-    defer shutdown.deinit();
     var server = try Server.ownListener(init.gpa, listener, session_name, .{
         .executable = if (argv.len == 0) "/bin/sh" else argv[0],
         .arguments = if (argv.len == 0) &.{"-i"} else argv[1..],
@@ -154,6 +155,7 @@ const Shutdown = struct {
     write_fd: linux.fd_t,
     previous_int: linux.Sigaction,
     previous_term: linux.Sigaction,
+    previous_hup: linux.Sigaction,
 
     // One foreground process on one thread. The handler only writes a byte
     // to wake poll; child cleanup and all other work happen outside it.
@@ -175,18 +177,23 @@ const Shutdown = struct {
         };
         var previous_int: linux.Sigaction = undefined;
         var previous_term: linux.Sigaction = undefined;
+        var previous_hup: linux.Sigaction = undefined;
         if (linux.errno(linux.sigaction(.INT, &action, &previous_int)) != .SUCCESS) return error.ShutdownSignalFailed;
         errdefer restore(.INT, &previous_int);
         if (linux.errno(linux.sigaction(.TERM, &action, &previous_term)) != .SUCCESS) return error.ShutdownSignalFailed;
+        errdefer restore(.TERM, &previous_term);
+        if (linux.errno(linux.sigaction(.HUP, &action, &previous_hup)) != .SUCCESS) return error.ShutdownSignalFailed;
         return .{
             .read_fd = fds[0],
             .write_fd = fds[1],
             .previous_int = previous_int,
             .previous_term = previous_term,
+            .previous_hup = previous_hup,
         };
     }
 
     fn deinit(self: *Shutdown) void {
+        restore(.HUP, &self.previous_hup);
         restore(.TERM, &self.previous_term);
         restore(.INT, &self.previous_int);
         signal_pipe.store(-1, .monotonic);

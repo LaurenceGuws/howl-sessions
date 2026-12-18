@@ -46,8 +46,13 @@ class Host:
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait(timeout=3)
-        os.close(self.master)
+        if self.master is not None:
+            os.close(self.master)
         os.close(self.slave)
+
+    def hangup(self):
+        os.close(self.master)
+        self.master = None
 
     def send(self, data):
         assert os.write(self.master, data) == len(data)
@@ -127,6 +132,35 @@ def expect_paste(tui, env, run, private):
     assert result.read_bytes() == b"firstsecond"
     assert run("term", "ls", "-s", "paste").strip().startswith(b"1")
     print("hs-tui: Bash Readline inserts multiline paste without execution; unbracketed application refused")
+
+
+def expect_hangup_cleanup(server, hs, env, sock):
+    assert not sock.exists()
+    with Host(
+        server, env, "--", "/usr/bin/bash", "--noprofile", "--norc", "-c",
+        """printf 'HANGUP_CHILD=%s\n' "$$"; while IFS= read -r line; do :; done""",
+    ) as foreground:
+        foreground.expect(b"listening unix:")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            view = subprocess.check_output([hs, "show", "-s", "default", "-t", "1"], env=env, timeout=5)
+            child = re.search(rb"HANGUP_CHILD=([0-9]+)", view)
+            if child:
+                break
+            time.sleep(0.02)
+        assert child
+        with os.fdopen(os.pidfd_open(int(child.group(1))), "rb") as pidfd:
+            foreground.hangup()
+            assert foreground.process.wait(timeout=5) == 128 + signal.SIGHUP
+            assert select.select([pidfd], [], [], 3)[0], "Sessions child did not exit"
+        assert not sock.exists()
+    with Host(server, env) as next_server:
+        next_server.expect(b"listening unix:")
+        assert not subprocess.check_output([hs, "ls"], env=env, timeout=5).strip()
+        assert b"stop accepted" in subprocess.check_output([hs, "stop"], env=env, timeout=5)
+        assert next_server.process.wait(timeout=5) == 0
+    assert not sock.exists()
+    print("Sessions: real foreground PTY hangup reaps its child and leaves the same pathname reusable")
 
 
 def main(server, hs, tui, nvim=None, yazi=None):
@@ -292,6 +326,7 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     except subprocess.TimeoutExpired:
                         service.kill()
                         service.wait(timeout=3)
+        expect_hangup_cleanup(server, hs, env, sock)
     print("hs-tui: picker, scoped input, Readline bells, full-grid edges and resize, explicit oversized viewport refusal, sibling survival, detach/rejoin, and TTY restoration passed")
 
 
