@@ -389,7 +389,7 @@ test "watch receipts cannot acknowledge another attachment or revision" {
 
 /// Maximum rows or columns in a terminal grid.
 pub const max_axis = 512;
-/// Limits retained and encoded work per snapshot.
+/// Bounds snapshot work while admitting the measured 45×213 Howl viewport.
 pub const max_cells = 16 * 1024;
 /// At most 24 UTF-8 scalars in a VT cell.
 pub const max_cluster_bytes = 96;

@@ -40,8 +40,10 @@ const Peer = struct {
     drive_receipt: bool = false,
     drive_receipt_sent: usize = 0,
     drive_receipt_until: ?Socket.Deadline = null,
+    // A history request can publish a new frame without a VT change.
     revision: u64 = 0,
     source_revision: u64 = 0,
+    // Freeze this peer's view, not the PTY or its canonical history.
     history_offset: u16 = 0,
     view_changed: bool = false,
     sent: usize = 0,
@@ -58,6 +60,7 @@ const TerminalId = enum(u64) { _ };
 const Session = struct {
     name: Socket.SessionName,
     keep_empty: bool = false,
+    // Removing a tab changes its neighbours' positions, never their IDs.
     last_terminal_id: u64 = 0,
     terminals: std.ArrayList(Entry) = .empty,
 
@@ -76,6 +79,7 @@ const Session = struct {
             allocator.destroy(self.terminal);
         }
 
+        // Losing a controller leaves the PTY and its VT intact.
         fn detach(self: *Entry, allocator: std.mem.Allocator) void {
             const peer = self.peer orelse return;
             if (peer.frame) |frame| allocator.free(frame);
@@ -963,6 +967,7 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             const result: Protocol.ControlResult = if (peer.kind == .view) view: {
                 if (self.listener.endpoint != .unix) break :view .history_unavailable;
                 const offset = @min(Protocol.Scrollback.max_lines, std.mem.readInt(u16, buffer[0..2], .big));
+                // The bank or retention may have changed after the last frame.
                 const view = entry.terminal.observation().semanticView(offset);
                 if (offset != 0 and view.history_offset == 0) break :view .history_unavailable;
                 peer.history_offset = @intCast(view.history_offset);

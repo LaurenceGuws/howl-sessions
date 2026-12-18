@@ -177,6 +177,7 @@ const Shutdown = struct {
         };
         var previous_int: linux.Sigaction = undefined;
         var previous_term: linux.Sigaction = undefined;
+        // A controlling-TTY hangup must reach normal child and socket cleanup.
         var previous_hup: linux.Sigaction = undefined;
         if (linux.errno(linux.sigaction(.INT, &action, &previous_int)) != .SUCCESS) return error.ShutdownSignalFailed;
         errdefer restore(.INT, &previous_int);

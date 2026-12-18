@@ -480,6 +480,7 @@ fn render(self: *Drive, body: []const u8) !void {
 
 fn drawScreen(header: Protocol.Header, body: []const u8, clear: bool, previous_cursor: ?u8, out: *std.Io.Writer) !?u8 {
     try Protocol.validate(header, body);
+    // Hide the cursor during repaint; only a live frame restores it below.
     try out.writeAll(if (clear) "\x1b[0m\x1b[?25l\x1b[2J" else "\x1b[0m\x1b[?25l");
     var cells: Protocol.Cells = .{ .remaining = body };
     var style: Protocol.Style = .{};
@@ -501,6 +502,7 @@ fn drawScreen(header: Protocol.Header, body: []const u8, clear: bool, previous_c
     }
     try out.writeAll("\x1b[0m");
     if (header.history_offset != 0) {
+        // Overlay the last row and leave the cursor hidden on a history page.
         var status: [96]u8 = undefined;
         const text = try std.fmt.bufPrint(&status, "History | {d} rows back | PgUp/PgDn | Esc: live", .{header.history_offset});
         try out.print("\x1b[{d};1H\x1b[K\x1b[7m{s}\x1b[0m", .{ header.rows, text[0..@min(header.cols, text.len)] });

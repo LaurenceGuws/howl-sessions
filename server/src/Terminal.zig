@@ -380,8 +380,8 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
                     },
                     .kitty_5522 => try self.emulator.declineKittyClipboard(request.generation),
                 },
-                // No host UI or provider is attached. Discard side-effect
-                // requests; VT rejects this operation if a reply is required.
+                // No host UI or provider: consume notifications such as BEL
+                // without closing the session. VT refuses if a reply is required.
                 else => try self.emulator.consumeConsequence(head.id()),
             }
         }
