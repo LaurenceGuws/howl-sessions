@@ -142,7 +142,7 @@ fn endpoint(uri: []const u8) !Address {
         const slash = std.mem.indexOfScalar(u8, body, '/') orelse return error.InvalidServerUri;
         const alias = body[0..slash];
         const path = body[slash..];
-        if (!Route.ssh_alias_valid(alias) or !Hopward.Connection.unixPathValid(path)) return error.InvalidServerUri;
+        if (!Route.isValidSshAlias(alias) or !Hopward.Connection.unixPathValid(path)) return error.InvalidServerUri;
         var address: Address = .{ .remote_unix = .{ .alias = .{}, .path = try Socket.Path.parse(path) } };
         try address.remote_unix.alias.set(alias);
         return address;
@@ -152,7 +152,7 @@ fn endpoint(uri: []const u8) !Address {
         const slash = std.mem.indexOfScalar(u8, body, '/') orelse return error.InvalidServerUri;
         const alias = body[0..slash];
         const target = try splitHostPort(body[slash + 1 ..]);
-        if (!Route.ssh_alias_valid(alias) or !Route.host_valid(target.host)) return error.InvalidServerUri;
+        if (!Route.isValidSshAlias(alias) or !Route.isValidHost(target.host)) return error.InvalidServerUri;
         var address: Address = .{ .remote = .{ .alias = .{}, .host = .{}, .port = target.port } };
         try address.remote.alias.set(alias);
         try address.remote.host.set(target.host);
@@ -183,14 +183,14 @@ pub const Connection = union(enum) {
             .remote_unix => |remote| return .{ .ssh = try Hopward.Connection.openUnix(init.io, remote.alias.slice(), remote.path.slice(), ssh_config) },
             .remote => |remote| {
                 var draft: Route.Draft = .{};
-                const transport = try draft.add_transport(0);
+                const transport = try draft.addTransport(0);
                 try transport.name.set("ssh");
                 transport.has_name = true;
                 transport.kind = .ssh;
                 transport.has_kind = true;
                 transport.ssh_alias = remote.alias;
                 transport.has_ssh_alias = true;
-                const route = try draft.add_route(0);
+                const route = try draft.addRoute(0);
                 try route.name.set("server");
                 route.has_name = true;
                 try route.transport.set("ssh");
