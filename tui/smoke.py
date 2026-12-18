@@ -84,7 +84,7 @@ class Host:
 def main(server, hs, tui, nvim=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
-        env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color")
+        env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color", INPUTRC="/dev/null")
         sock = Path(private) / "howl-sessions" / ".server.sock"
         with subprocess.Popen(
             [server, "--terminals", "0", "--", "/usr/bin/bash", "--noprofile", "--norc", "-i"],
@@ -111,6 +111,11 @@ def main(server, hs, tui, nvim=None):
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
                     pid = host.expect(pid_pattern).group(1)
                     host.expect(b"26 90")
+                    host.send(b"bind 'set bell-style audible'; printf 'READLINE_%s\\n' READY\n")
+                    host.expect(b"READLINE_READY")
+                    host.send(b"\x7f" * 40)
+                    host.send(b"printf 'AFTER_BELLS_%s\\n' READY\n")
+                    host.expect(b"AFTER_BELLS_READY")
                     host.send(b"printf '\\033[0;7;38;5;42;48;2;18;52;86mSTYLE_%s \\033[0m\\n' READY\n")
                     host.expect(b"\x1b[0;7;38;5;42;48;2;18;52;86mSTYLE_READY ")
                     win_size(host.slave, 30, 100)
@@ -120,6 +125,8 @@ def main(server, hs, tui, nvim=None):
                     host.send(b"\x1d")
                     host.send(b"d")
                     host.leave(0)
+                assert service.poll() is None
+                assert run("ls", "-s", "first").strip()
                 idle = run("show", "-s", "first", "-t", "1")
                 assert b"LOCAL_HOST_PID=" not in idle
                 with Host(tui, env, "-s", "work", "-t", "1") as host:
@@ -168,7 +175,7 @@ def main(server, hs, tui, nvim=None):
                     except subprocess.TimeoutExpired:
                         service.kill()
                         service.wait(timeout=3)
-    print("hs-tui: picker, scoped input, styled blanks, real SIGWINCH, detach/rejoin, and TTY restoration passed")
+    print("hs-tui: picker, scoped input, Readline bells, styled blanks, real SIGWINCH, detach/rejoin, and TTY restoration passed")
 
 
 if __name__ == "__main__":

@@ -350,8 +350,13 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
         const progress = try self.emulator.feedAtServiceBoundary(remaining, timestamp);
         if (progress.input_blocked != null) return error.VtInputBlocked;
         if (progress.consumed == 0) return error.VtFeedStalled;
-        // There is no host request policy here yet. Do not silently drop one.
-        if (self.emulator.consequenceCount() != 0) return error.UnsupportedHostConsequence;
+        while (self.emulator.consequenceHead()) |head| {
+            switch (head) {
+                // This host has no bell UI. A bell has no PTY reply.
+                .bell => |bell| try self.emulator.consumeConsequence(bell.id),
+                else => return error.UnsupportedHostConsequence,
+            }
+        }
         if (self.write_closed) try self.retireUndeliverableReplies();
         remaining = remaining[progress.consumed..];
     }
@@ -382,6 +387,19 @@ test "a child gets its cursor reply without an attached client" {
     try std.testing.expectEqual(@as(usize, 0), terminal.emulator.replyBytes().len);
     try expectRow(&terminal, 0, "reply-ok");
     try expectRow(&terminal, 1, "late-tail");
+}
+
+test "a burst of audible bells does not block later terminal output" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal,
+        \\for ((i = 0; i < 100; i++)); do printf '\a'; done
+        \\printf 'after-bells'
+    );
+    defer terminal.deinit();
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
+    try std.testing.expectEqual(@as(usize, 0), terminal.emulator.replyBytes().len);
+    try expectRow(&terminal, 0, "after-bells");
 }
 
 test "a real child receives older reply, local input and newer reply in order at its new size" {

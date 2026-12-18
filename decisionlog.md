@@ -407,3 +407,10 @@ style change before a cell only when its style changes. Rebuild local SGR
 from validated fields; never forward an application's terminal controls.
 Keep indexed/default colours owned by the local terminal, and keep the
 automation CLI plain text. Wire v9 intentionally requires matching binaries.
+
+## Keep terminal bells local to VT
+
+Readline emits BEL when Backspace hits the start of its line. The Sessions
+server consumes the exact bell occurrence and continues processing the PTY;
+there is no sound, client notification, or reply. This policy does not grant
+or acknowledge other host requests. The wire is unchanged.
