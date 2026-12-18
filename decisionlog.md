@@ -399,3 +399,11 @@ Use the same terminal IDs, one controller, resize receipts, and explicit
 detach; a new attachment observes the same PTY. The automation CLI remains
 one-shot. Start with local text and cursor rendering, no style-wire change,
 and no dependency from Howl App to Sessions.
+
+## Carry typed style runs in the snapshot
+
+Capture a small SGR subset from the canonical VT grid. Encode a bounded
+style change before a cell only when its style changes. Rebuild local SGR
+from validated fields; never forward an application's terminal controls.
+Keep indexed/default colours owned by the local terminal, and keep the
+automation CLI plain text. Wire v9 intentionally requires matching binaries.

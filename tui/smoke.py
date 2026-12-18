@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -80,7 +81,7 @@ class Host:
         assert termios.tcgetattr(self.slave) == self.saved
 
 
-def main(server, hs, tui):
+def main(server, hs, tui, nvim=None):
     Path(".zig-cache").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".zig-cache").resolve()) as private:
         env = dict(os.environ, XDG_RUNTIME_DIR=private, TERM="xterm-256color")
@@ -96,6 +97,7 @@ def main(server, hs, tui):
                 assert sock.is_socket()
                 def run(*args):
                     return subprocess.check_output([hs, *args], env=env, timeout=5)
+                assert not run("ls").strip()
                 for name in ("first", "work"):
                     assert run("new", name).strip() == name.encode()
                     assert run("term", "new", "-s", name).strip() == b"1"
@@ -109,6 +111,8 @@ def main(server, hs, tui):
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
                     pid = host.expect(pid_pattern).group(1)
                     host.expect(b"26 90")
+                    host.send(b"printf '\\033[0;7;38;5;42;48;2;18;52;86mSTYLE_%s \\033[0m\\n' READY\n")
+                    host.expect(b"\x1b[0;7;38;5;42;48;2;18;52;86mSTYLE_READY ")
                     win_size(host.slave, 30, 100)
                     host.process.send_signal(signal.SIGWINCH)
                     host.send(b"stty size\n")
@@ -128,6 +132,32 @@ def main(server, hs, tui):
                     host.leave(130)
                 assert service.poll() is None
                 assert b"REJOINED_PID=" + pid in run("show", "-s", "work", "-t", "1")
+                if nvim is not None:
+                    with Host(tui, env, "-s", "work", "-t", "1") as host:
+                        host.expect(b"REJOINED_PID=" + pid)
+                        host.send(
+                            (
+                                f"{shlex.quote(nvim)} --clean -n -i NONE"
+                                " -c 'set termguicolors noruler'"
+                                " -c 'highlight Visual gui=reverse guifg=#123456 guibg=#654321'"
+                                """ -c 'call setline(1, "STYLEUNSAVED")'"""
+                                " -c 'normal! 0v3l'\n"
+                            ).encode()
+                        )
+                        styled = b"\x1b[0;7;38;2;18;52;86;48;2;101;67;33mSTYL"
+                        host.expect(styled)
+                        cursor = len(host.output)
+                        win_size(host.slave, 30, 100)
+                        host.process.send_signal(signal.SIGWINCH)
+                        host.expect(b"\x1b[30;1H", start=cursor)
+                        host.send(b"\x1dd")
+                        host.leave(0)
+                    with Host(tui, env, "-s", "work", "-t", "1") as host:
+                        host.expect(styled)
+                        host.expect(b"EUNSAVED")
+                        host.send(b"\x1dd")
+                        host.leave(0)
+                    print("hs-tui: real Neovim Visual styling, resize and unsaved buffer survived detach/rejoin")
                 assert b"stop accepted" in run("stop")
                 assert service.wait(timeout=5) == 0
             finally:
@@ -138,7 +168,7 @@ def main(server, hs, tui):
                     except subprocess.TimeoutExpired:
                         service.kill()
                         service.wait(timeout=3)
-    print("hs-tui: picker, scoped input, real SIGWINCH, detach/rejoin, and TTY restoration passed")
+    print("hs-tui: picker, scoped input, styled blanks, real SIGWINCH, detach/rejoin, and TTY restoration passed")
 
 
 if __name__ == "__main__":

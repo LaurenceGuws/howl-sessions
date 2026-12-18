@@ -1,7 +1,7 @@
-//! Bounded text-view baseline. Explicit wire bytes; no native VT layouts.
+//! Bounded terminal snapshots. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 8;
+const version: u8 = 9;
 
 /// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
@@ -393,7 +393,8 @@ pub const max_axis = 512;
 pub const max_cells = 4096;
 /// At most 24 UTF-8 scalars in a VT cell.
 pub const max_cluster_bytes = 96;
-const max_body = max_cells * (1 + max_cluster_bytes);
+const max_cell_bytes = 1 + max_cluster_bytes + @sizeOf(Style.Bytes);
+const max_body = max_cells * max_cell_bytes;
 /// Tag, identity, revision, length, geometry and cursor.
 pub const HeaderBytes = [33]u8;
 
@@ -544,6 +545,31 @@ test "cells reject controls, truncated clusters and trailing cells" {
     try std.testing.expectError(error.InvalidSnapshot, cells.next());
 }
 
+test "styles are bounded and validated without changing plain-text output" {
+    const style: Style = .{ .fg = .indexed(123), .bg = .rgb(0x112233), .flags = 17 };
+    var body = style.encode() ++ "\x01x\x00".*;
+    const header: Header = .{ .attachment = 1, .revision = 1, .rows = 1, .cols = 2, .cursor_row = 0, .cursor_col = 0, .cursor_visible = true, .length = body.len };
+    var cells: Cells = .{ .remaining = &body };
+    try std.testing.expectEqualStrings("x", (try cells.next()).text);
+    try std.testing.expectEqual(style, cells.style);
+    try std.testing.expect((try cells.next()) == .blank);
+    try std.testing.expectEqual(style, cells.style);
+    var buffer: [8]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try writeRows(header, &body, &out);
+    try std.testing.expectEqualStrings("x\n", out.buffered());
+    cells = .{ .remaining = body[0..9] };
+    try std.testing.expectError(error.InvalidSnapshot, cells.next());
+    body[1] = 64;
+    try std.testing.expectError(error.InvalidSnapshot, validate(header, &body));
+    body[1] = 0;
+    body[2] = 128;
+    try std.testing.expectError(error.InvalidSnapshot, validate(header, &body));
+    body[2] = 0;
+    body[10] = 255;
+    try std.testing.expectError(error.InvalidSnapshot, validate(header, &body));
+}
+
 /// Validates grid dimensions before the sender or receiver allocates a body.
 pub fn gridCellCount(rows: u16, cols: u16) !usize {
     const count = @as(usize, rows) * cols;
@@ -593,7 +619,7 @@ pub const Header = struct {
         };
         const count = try gridCellCount(header.rows, header.cols);
         if (header.attachment == 0 or header.cursor_row >= header.rows or header.cursor_col >= header.cols or
-            header.length < count or header.length > count * (1 + max_cluster_bytes)) return error.InvalidSnapshot;
+            header.length < count or header.length > count * max_cell_bytes) return error.InvalidSnapshot;
         return header;
     }
 
@@ -603,15 +629,72 @@ pub const Header = struct {
     }
 };
 
+/// A terminal color retains its default/indexed identity or carries opaque RGB.
+pub const Color = enum(u32) {
+    default = 0,
+    _,
+
+    /// Preserves an index in the host terminal palette.
+    pub fn indexed(index: u8) Color {
+        return @fromBackingInt(@intCast(1 + @as(u32, index)));
+    }
+
+    /// Preserves the three RGB channels.
+    pub fn rgb(value: u24) Color {
+        return @fromBackingInt(@intCast(0x1000000 + @as(u32, value)));
+    }
+
+    fn decode(value: u32) !Color {
+        switch (value) {
+            0...256, 0x1000000...0x1ffffff => return @fromBackingInt(@intCast(value)),
+            else => return error.InvalidSnapshot,
+        }
+    }
+};
+
+/// An optional run change before a cell. The default style starts each snapshot.
+pub const Style = struct {
+    fg: Color = .default,
+    bg: Color = .default,
+    /// Explicit SGR subset: bold, dim, italic, underline, reverse, strike.
+    flags: u6 = 0,
+    const marker = 254;
+    const Bytes = [10]u8;
+
+    /// Encodes the style marker and its fixed-size fields.
+    pub fn encode(self: Style) Bytes {
+        var bytes: Bytes = .{ marker, self.flags } ++ @as([8]u8, @splat(0));
+        std.mem.writeInt(u32, bytes[2..6], @backingInt(self.fg), .big);
+        std.mem.writeInt(u32, bytes[6..10], @backingInt(self.bg), .big);
+        return bytes;
+    }
+
+    fn decode(bytes: *const Bytes) !Style {
+        if (bytes[1] > 63) return error.InvalidSnapshot;
+        return .{
+            .fg = try Color.decode(std.mem.readInt(u32, bytes[2..6], .big)),
+            .bg = try Color.decode(std.mem.readInt(u32, bytes[6..10], .big)),
+            .flags = @intCast(bytes[1]),
+        };
+    }
+};
+
 /// One cell in row-major order; continuation occupies a cell but emits no text.
 pub const Cell = union(enum) { blank, continuation, text: []const u8 };
 
-/// Decodes one marker and its optional UTF-8 cluster at a time.
+/// Decodes cells and retains the current style across rows.
 pub const Cells = struct {
     remaining: []const u8,
+    style: Style = .{},
 
     /// Reads one cell and rejects invalid UTF-8 and terminal control scalars.
     pub fn next(self: *Cells) !Cell {
+        if (self.remaining.len != 0 and self.remaining[0] == Style.marker) {
+            if (self.remaining.len < @sizeOf(Style.Bytes) + 1) return error.InvalidSnapshot;
+            self.style = try Style.decode(self.remaining[0..@sizeOf(Style.Bytes)]);
+            self.remaining = self.remaining[@sizeOf(Style.Bytes)..];
+            if (self.remaining[0] == 255) return error.InvalidSnapshot;
+        }
         if (self.remaining.len == 0) return error.InvalidSnapshot;
         const len = self.remaining[0];
         self.remaining = self.remaining[1..];

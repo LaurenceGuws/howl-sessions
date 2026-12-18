@@ -713,6 +713,14 @@ fn scrollbackFrame(self: *Server, bytes: *const Protocol.Scrollback.Bytes) ![]u8
     return self.allocator.realloc(buffer, header_len + length);
 }
 
+fn snapshotColor(color: @import("howl_vt").Terminal.Color) Protocol.Color {
+    return switch (color.colorKind()) {
+        .default => .default,
+        .indexed => .indexed(@intCast(color.colorValue())),
+        .rgb, .rgba => .rgb(@truncate(color.colorValue())),
+    };
+}
+
 fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
     const observation = terminal.observation();
     const view = observation.semanticView(0);
@@ -721,13 +729,31 @@ fn snapshot(self: *Server, terminal: *const Terminal, attachment: u64) ![]u8 {
     errdefer bytes.deinit(self.allocator);
     try bytes.resize(self.allocator, @sizeOf(Protocol.HeaderBytes));
 
+    var style: Protocol.Style = .{};
     for (0..view.rows) |row| for (0..view.cols) |col| {
         const r: u16 = @intCast(row);
         const c: u16 = @intCast(col);
         const cell = view.cellInfoAt(r, c);
-        if (cell.x != 0 or cell.y != 0) {
+        if (!cell.attrs.invisible and (cell.x != 0 or cell.y != 0)) {
             try bytes.append(self.allocator, 255);
-        } else if (cell.codepoint == 0) {
+            continue;
+        }
+        const attrs = cell.attrs;
+        const next: Protocol.Style = .{
+            .fg = snapshotColor(attrs.fg),
+            .bg = snapshotColor(attrs.bg),
+            .flags = @as(u6, @intFromBool(attrs.bold)) |
+                (@as(u6, @intFromBool(attrs.dim)) << 1) |
+                (@as(u6, @intFromBool(attrs.italic)) << 2) |
+                (@as(u6, @intFromBool(attrs.underline)) << 3) |
+                (@as(u6, @intFromBool(attrs.reverse)) << 4) |
+                (@as(u6, @intFromBool(attrs.strikethrough)) << 5),
+        };
+        if (!std.meta.eql(style, next)) {
+            try bytes.appendSlice(self.allocator, &next.encode());
+            style = next;
+        }
+        if (cell.codepoint == 0 or attrs.invisible) {
             try bytes.append(self.allocator, 0);
         } else {
             var scalars: [24]u21 = undefined;

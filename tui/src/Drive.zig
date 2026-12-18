@@ -8,7 +8,7 @@ const Protocol = Client.Protocol;
 const Drive = @This();
 const turn_ms = 3000;
 const enter_screen = "\x1b[?1049h";
-const leave_screen = "\x18\x1b[?1049l\x1b[?25h";
+const leave_screen = "\x18\x1b[0m\x1b[?1049l\x1b[?25h";
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
 const Send = enum { idle, control, seen };
 
@@ -56,7 +56,6 @@ const Tty = struct {
         raw.cflag.PARENB = false;
         raw.cc[@backingInt(linux.V.MIN)] = 1;
         raw.cc[@backingInt(linux.V.TIME)] = 0;
-        // Snapshot output is still newline-delimited, so leave output flags alone.
         try set(fd, &raw);
         return .{ .saved = saved, .signal_fd = signal_fd, .previous_mask = previous_mask };
     }
@@ -381,25 +380,46 @@ fn render(self: *Drive, body: []const u8) !void {
 
 fn drawScreen(header: Protocol.Header, body: []const u8, clear: bool, out: *std.Io.Writer) !void {
     try Protocol.validate(header, body);
-    try out.writeAll(if (clear) "\x1b[?25l\x1b[2J" else "\x1b[?25l");
+    try out.writeAll(if (clear) "\x1b[0m\x1b[?25l\x1b[2J" else "\x1b[0m\x1b[?25l");
     var cells: Protocol.Cells = .{ .remaining = body };
+    var style: Protocol.Style = .{};
     for (0..header.rows) |row| {
         // Absolute placement cancels deferred wrap at the right edge.
         try out.print("\x1b[{d};1H", .{row + 1});
-        var blanks: usize = 0;
-        for (0..header.cols) |_| switch (try cells.next()) {
-            .blank => blanks += 1,
-            .continuation => {},
-            .text => |text| {
-                try out.splatByteAll(' ', blanks);
-                blanks = 0;
-                try out.writeAll(text);
-            },
-        };
-        if (blanks != 0) try out.writeAll("\x1b[K");
+        for (0..header.cols) |_| {
+            const cell = try cells.next();
+            if (!std.meta.eql(style, cells.style)) {
+                try writeStyle(cells.style, out);
+                style = cells.style;
+            }
+            switch (cell) {
+                .blank => try out.writeByte(' '),
+                .continuation => {},
+                .text => |text| try out.writeAll(text),
+            }
+        }
     }
+    try out.writeAll("\x1b[0m");
     try out.print("\x1b[{d};{d}H", .{ header.cursor_row + 1, header.cursor_col + 1 });
     if (header.cursor_visible) try out.writeAll("\x1b[?25h");
+}
+
+fn writeStyle(style: Protocol.Style, out: *std.Io.Writer) !void {
+    try out.writeAll("\x1b[0");
+    for ([_]u8{ 1, 2, 3, 4, 7, 9 }, 0..) |sgr, bit| {
+        if (style.flags & (@as(u6, 1) << @as(u3, @intCast(bit))) != 0)
+            try out.print(";{d}", .{sgr});
+    }
+    for ([_]Protocol.Color{ style.fg, style.bg }, [_]u8{ 38, 48 }) |color, sgr| {
+        const value = @backingInt(color);
+        if (value == 0) continue;
+        if (value <= 256) {
+            try out.print(";{d};5;{d}", .{ sgr, value - 1 });
+        } else {
+            try out.print(";{d};2;{d};{d};{d}", .{ sgr, (value >> 16) & 255, (value >> 8) & 255, value & 255 });
+        }
+    }
+    try out.writeByte('m');
 }
 
 fn leaveScreen(self: *Drive) !void {
@@ -442,7 +462,26 @@ test "screen redraw positions the cursor and never publishes malformed text" {
     try std.testing.expectError(error.InvalidSnapshot, drawScreen(header, &.{ 1, 27, 0, 0, 0 }, true, &out));
     try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
     try drawScreen(header, &.{ 1, 'x', 0, 0, 0 }, true, &out);
-    try std.testing.expectEqualStrings("\x1b[?25l\x1b[2J\x1b[1;1Hx\x1b[K\x1b[2;1H\x1b[K\x1b[2;1H", out.buffered());
+    try std.testing.expectEqualStrings("\x1b[0m\x1b[?25l\x1b[2J\x1b[1;1Hx \x1b[2;1H  \x1b[0m\x1b[2;1H", out.buffered());
+}
+
+test "styled blank cells paint and style resets before restoring the cursor" {
+    const style: Protocol.Style = .{ .fg = .indexed(42), .bg = .rgb(0x123456), .flags = 16 };
+    const body = style.encode() ++ "\x01a\x00".*;
+    const header: Protocol.Header = .{
+        .attachment = 1,
+        .revision = 1,
+        .rows = 1,
+        .cols = 2,
+        .cursor_row = 0,
+        .cursor_col = 0,
+        .cursor_visible = true,
+        .length = body.len,
+    };
+    var buffer: [128]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try drawScreen(header, &body, false, &out);
+    try std.testing.expectEqualStrings("\x1b[0m\x1b[?25l\x1b[1;1H\x1b[0;7;38;5;42;48;2;18;52;86ma \x1b[0m\x1b[1;1H\x1b[?25h", out.buffered());
 }
 
 fn writeDisplay(self: *Drive) !void {
