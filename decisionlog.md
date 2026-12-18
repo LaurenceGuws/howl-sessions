@@ -489,3 +489,12 @@ transcript. Offsets clamp to retained primary rows and alternate screens
 expose none. View frames reuse the one outstanding snapshot credit and
 sequence independently of canonical VT revisions. This is a private Unix
 duplex operation. The automation text dump is unchanged. Wire v13.
+
+## Route page keys using the inner terminal's active screen
+
+Wire v14 snapshots identify the active bank and whether the attachment
+can browse retained rows. Page Up browses history only when available;
+Page Down returns to live at the bottom. Alternate-screen apps keep both
+keys. The server rechecks positive offsets against the current VT and
+resumes live delivery if history becomes unavailable while browsing.
+The outer host's alternate screen is not a routing signal.

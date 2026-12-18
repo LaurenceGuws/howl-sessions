@@ -1,7 +1,7 @@
 //! Bounded terminal snapshots. Explicit wire bytes; no native VT layouts.
 const std = @import("std");
 
-const version: u8 = 13;
+const version: u8 = 14;
 
 /// Selects a terminal inside an explicitly named session.
 pub const Attach = struct {
@@ -619,10 +619,32 @@ test "snapshot cursor flags preserve visibility, shape and blink independently" 
             };
             var bytes = header.encode();
             try std.testing.expectEqual(header, try Header.decode(&bytes));
-            bytes[32] |= 32;
+            bytes[32] |= 64;
             try std.testing.expectError(error.InvalidSnapshot, Header.decode(&bytes));
         }
     }
+}
+
+test "snapshot history cannot claim primary rows on an alternate screen" {
+    var header: Header = .{
+        .attachment = 1,
+        .revision = 1,
+        .length = 1,
+        .rows = 1,
+        .cols = 1,
+        .cursor_row = 0,
+        .cursor_col = 0,
+        .cursor_visible = false,
+        .alternate_screen = true,
+    };
+    try std.testing.expectEqual(header, try Header.decode(&header.encode()));
+    header.history_available = true;
+    try std.testing.expectError(error.InvalidSnapshot, Header.decode(&header.encode()));
+    header.alternate_screen = false;
+    header.history_offset = 1;
+    try std.testing.expectEqual(header, try Header.decode(&header.encode()));
+    header.history_available = false;
+    try std.testing.expectError(error.InvalidSnapshot, Header.decode(&header.encode()));
 }
 
 test "admit the full Howl grid without removing the cell or byte bound" {
@@ -681,7 +703,8 @@ pub const Header = struct {
     cursor_visible: bool,
     cursor_shape: CursorShape = .block,
     cursor_blink: bool = true,
-    history_view: bool = false,
+    alternate_screen: bool = false,
+    history_available: bool = false,
     history_offset: u16 = 0,
     length: u32,
 
@@ -696,18 +719,19 @@ pub const Header = struct {
         std.mem.writeInt(u16, bytes[26..28], self.cols, .big);
         std.mem.writeInt(u16, bytes[28..30], self.cursor_row, .big);
         std.mem.writeInt(u16, bytes[30..32], self.cursor_col, .big);
-        // Low bit is visibility, then two bits of shape, then blink.
+        // Cursor visibility, shape and blink, then the active bank and history availability.
         bytes[32] = @as(u8, @intFromBool(self.cursor_visible)) |
             (@as(u8, @backingInt(self.cursor_shape)) << 1) |
             (@as(u8, @intFromBool(self.cursor_blink)) << 3) |
-            (@as(u8, @intFromBool(self.history_view)) << 4);
+            (@as(u8, @intFromBool(self.alternate_screen)) << 4) |
+            (@as(u8, @intFromBool(self.history_available)) << 5);
         std.mem.writeInt(u16, bytes[33..35], self.history_offset, .big);
         return bytes;
     }
 
     /// Decodes and checks the entire header before a payload can be allocated.
     pub fn decode(bytes: *const HeaderBytes) !Header {
-        if (!std.mem.eql(u8, bytes[0..4], &snapshot_tag) or bytes[32] & 0xe0 != 0) return error.InvalidSnapshot;
+        if (!std.mem.eql(u8, bytes[0..4], &snapshot_tag) or bytes[32] & 0xc0 != 0) return error.InvalidSnapshot;
         const header: Header = .{
             .attachment = std.mem.readInt(u64, bytes[4..12], .big),
             .revision = std.mem.readInt(u64, bytes[12..20], .big),
@@ -719,15 +743,16 @@ pub const Header = struct {
             .cursor_visible = bytes[32] & 1 != 0,
             .cursor_shape = @fromBackingInt(@as(u2, @truncate(bytes[32] >> 1))),
             .cursor_blink = bytes[32] & 8 != 0,
-            .history_view = bytes[32] & 16 != 0,
+            .alternate_screen = bytes[32] & 16 != 0,
+            .history_available = bytes[32] & 32 != 0,
             .history_offset = std.mem.readInt(u16, bytes[33..35], .big),
         };
         const count = try gridCellCount(header.rows, header.cols);
         if (header.attachment == 0 or header.cursor_row >= header.rows or header.cursor_col >= header.cols or
             header.length < count or header.length > count * max_cell_bytes or
             header.history_offset > Scrollback.max_lines or
-            (!header.history_view and header.history_offset != 0) or
-            (header.history_view and header.cursor_visible)) return error.InvalidSnapshot;
+            (header.alternate_screen and header.history_available) or
+            (header.history_offset != 0 and (!header.history_available or header.cursor_visible))) return error.InvalidSnapshot;
         return header;
     }
 

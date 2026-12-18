@@ -170,6 +170,13 @@ def expect_history(tui, env, run, private):
     done = Path(private) / "print-done"
     with Host(tui, env, "-s", "history", "-t", "1") as host:
         host.expect(b"\x1b[?1049h")
+        # A primary screen with no history stays live and keeps its keys.
+        assert not run("scrollback", "get", "-s", "history", "-t", "1").strip()
+        host.send(b"printf 'EMPTY_%s' READY; if IFS= read -rsN 4 key && [[ $key == $'\\e[5~' ]]; then printf 'EMPTY_%s\\n' PASS; fi\n")
+        host.expect(b"EMPTY_READY")
+        host.send(b"\x1b[5~")
+        host.expect(b"EMPTY_PASS")
+        assert b"History | " not in host.output
         host.send((
             "for n in {1..120}; do printf '\\033[31mHISTORY-%03d\\033[0m\\n' \"$n\"; done; "
             f"(while [[ ! -e {shlex.quote(str(gate))} ]]; do sleep .02; done; "
@@ -177,7 +184,7 @@ def expect_history(tui, env, run, private):
         ).encode())
         host.expect(b"\x1b[0;38;5;1mHISTORY-120")
         cursor = len(host.output)
-        host.send(b"\x1ds")
+        host.send(b"\x1b[5~")
         host.expect(b"\x1b[0;38;5;1mHISTORY-040", start=cursor)
         host.expect(b"History | 44 rows back", start=cursor)
         cursor = len(host.output)
@@ -200,23 +207,39 @@ def expect_history(tui, env, run, private):
             host.output.extend(os.read(host.master, 8192))
         previous = len(host.output)
         assert b"LIVE_AFTER_HISTORY" not in host.output
-        host.send(b"\x1b")
+        host.send(b"\x1b[6~")
         host.expect(b"LIVE_AFTER_HISTORY", start=previous)
         host.send(b"printf 'KEYS_%s\\n' LIVE\n")
         host.expect(b"KEYS_LIVE")
         assert b"DO_NOT_SEND" not in host.output
-        host.send(b"printf '\\033[?1049hALT_%s' ONLY\n")
-        host.expect(b"ALT_ONLY")
+        gate = Path(private) / "alternate-gate"
+        host.send((
+            f"(while [[ ! -e {shlex.quote(str(gate))} ]]; do sleep .02; done; "
+            "printf '\\033[?1049hALT_%s' READY) & "
+            "if IFS= read -rsN 8 keys && [[ $keys == $'\\e[5~\\e[6~' ]]; "
+            "then printf 'ALT_%s' KEYS; fi; printf '\\033[?1049lPRIMARY_%s\\n' BACK\n"
+        ).encode())
         cursor = len(host.output)
-        host.send(b"\x1ds")
-        host.expect(b"History | 0 rows back", start=cursor)
-        assert b"HISTORY-040" not in host.output[cursor:]
+        host.send(b"\x1b[5~")
+        host.expect(b"History | ", start=cursor)
+        # Enter alternate while the client is browsing, without input from it.
+        gate.touch()
+        cursor = len(host.output)
+        host.expect(b"ALT_READY", start=cursor)
+        cursor = len(host.output)
+        host.send(b"\x1b[5~\x1b[6~")
+        host.expect(b"ALT_KEYS", start=cursor)
+        host.expect(b"PRIMARY_BACK", start=cursor)
+        assert b"History | " not in host.output[cursor:]
+        cursor = len(host.output)
+        host.send(b"\x1b[5~")
+        host.expect(b"History | ", start=cursor)
         cursor = len(host.output)
         host.send(b"\x1b")
-        host.expect(b"ALT_ONLY", start=cursor)
+        host.expect(b"PRIMARY_BACK", start=cursor)
         host.send(b"\x1dd")
         host.leave(0)
-    print("hs-tui: styled frozen history, page navigation, live PTY output and alternate-screen isolation passed")
+    print("hs-tui: direct styled history, empty history, and alternate-screen key routing passed")
 
 
 def main(server, hs, tui, nvim=None, yazi=None):

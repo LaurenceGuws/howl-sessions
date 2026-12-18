@@ -5,8 +5,7 @@ const linux = std.os.linux;
 const Client = @import("session_client");
 const Socket = Client.Socket;
 const Protocol = Client.Protocol;
-const Paste = @import("Paste.zig");
-const HistoryKeys = @import("HistoryKeys.zig");
+const Input = @import("Input.zig");
 const input_chunk = 1024;
 const Drive = @This();
 const turn_ms = 3000;
@@ -102,7 +101,7 @@ const Tty = struct {
 const Escape = struct {
     pending: bool = false,
     const prefix = 0x1d;
-    const Action = enum { none, detach, history };
+    const Action = enum { none, detach };
 
     fn filter(self: *Escape, bytes: []const u8, out: []u8) struct { len: usize, action: Action } {
         var n: usize = 0;
@@ -110,7 +109,6 @@ const Escape = struct {
             if (self.pending) {
                 self.pending = false;
                 if (byte == 'd') return .{ .len = n, .action = .detach };
-                if (byte == 's') return .{ .len = n, .action = .history };
                 if (byte != prefix) {
                     out[n] = prefix;
                     n += 1;
@@ -136,18 +134,15 @@ test "interactive escape spans reads and can send a literal prefix" {
     const third = escape.filter("cd\x1ddignored", &out);
     try std.testing.expectEqualStrings("\x1dcd", out[0..third.len]);
     try std.testing.expectEqual(Escape.Action.detach, third.action);
-    try std.testing.expectEqual(Escape.Action.history, escape.filter("\x1ds", &out).action);
 }
 
 allocator: std.mem.Allocator,
 tty: Tty,
 escape: Escape = .{},
-paste: Paste = .{},
+input: Input = .{},
 marker_until: ?Socket.Deadline = null,
-history_keys: HistoryKeys = .{},
-history_key_until: ?Socket.Deadline = null,
-history_on: bool = false,
-history_open: bool = false,
+history_offset: u16 = 0,
+can_page_up: bool = false,
 history_target: bool = false,
 view_until: ?Socket.Deadline = null,
 local_input: [input_chunk]u8 = undefined,
@@ -210,7 +205,7 @@ pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, te
     }
     const result = drive.pump(display);
     const screen_result = drive.leaveScreen();
-    try tty.restore(display, drive.paste.active or drive.local_start < drive.local_end);
+    try tty.restore(display, drive.input.active or drive.local_start < drive.local_end);
     try screen_result;
     try result;
 }
@@ -225,7 +220,7 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
         if (self.desired_size) |size| {
             const previous = self.remote_size.?;
             if (previous.rows != size.rows or previous.cols != size.cols) {
-                if (self.history_on) {
+                if (self.history_offset != 0) {
                     try self.selectHistory(0);
                 } else {
                     self.control[@sizeOf(Protocol.RequestBytes)..][0..@sizeOf(Protocol.Size.Bytes)].* = size.encode();
@@ -234,23 +229,18 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
                 }
             }
         }
-        if (self.history_open and self.control_until == null) {
-            self.history_open = false;
-            try self.navigate(.older);
-        }
     }
     if (self.canReadKeys()) {
-        if (self.local_start < self.local_end) try self.consumeLocal();
+        while (self.canReadKeys() and self.local_start < self.local_end) try self.consumeLocal();
         if (self.canReadKeys()) if (self.marker_until) |deadline| {
             if (try deadline.remaining() == 0) {
                 self.marker_until = null;
-                try self.sendKeys(self.paste.flushOpener());
-            }
-        };
-        if (self.canReadKeys()) if (self.history_key_until) |deadline| {
-            if (try deadline.remaining() == 0) {
-                self.history_key_until = null;
-                if (self.history_keys.expire()) |action| try self.navigate(action);
+                const keys = self.input.flushOpener();
+                if (self.history_offset != 0 and keys.len == 1) {
+                    try self.navigate(.live);
+                } else {
+                    try self.sendKeys(keys);
+                }
             }
         };
     }
@@ -268,11 +258,9 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
         }
     }
     if (self.canReadKeys()) {
-        for ([_]?Socket.Deadline{ self.marker_until, self.history_key_until }) |limit| {
-            if (limit) |deadline| {
-                const remaining = try deadline.remaining();
-                timeout = if (timeout < 0) remaining else @min(timeout, remaining);
-            }
+        if (self.marker_until) |deadline| {
+            const remaining = try deadline.remaining();
+            timeout = if (timeout < 0) remaining else @min(timeout, remaining);
         }
     }
     if (self.sending == .idle) {
@@ -315,7 +303,7 @@ fn step(self: *Drive, input_fd: linux.fd_t) !void {
 
 fn canReadKeys(self: *const Drive) bool {
     return self.stdin_open and self.screen_started and !self.detaching and self.socket_open and
-        self.attachment != null and self.control_until == null and self.view_until == null and !self.history_open;
+        self.attachment != null and self.control_until == null and self.view_until == null;
 }
 
 fn readInput(self: *Drive, fd: linux.fd_t) !void {
@@ -328,8 +316,8 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
     }
     if (read == 0) {
         self.stdin_open = false;
-        if (self.paste.active) return error.IncompletePaste;
-        return self.sendKeys(self.paste.flushOpener());
+        if (self.input.active) return error.IncompletePaste;
+        return self.sendKeys(self.input.flushOpener());
     }
     self.local_start = 0;
     self.local_end = read;
@@ -338,47 +326,37 @@ fn readInput(self: *Drive, fd: linux.fd_t) !void {
 
 fn consumeLocal(self: *Drive) !void {
     var keys: [input_chunk + Protocol.Paste.start.len]u8 = undefined;
-    const scan = self.paste.scan(self.local_input[self.local_start..self.local_end], &keys);
+    const scan = self.input.scan(self.local_input[self.local_start..self.local_end], &keys, self.can_page_up, self.history_offset != 0);
     self.local_start += scan.consumed;
-    self.marker_until = if (self.paste.pendingOpener()) try Socket.Deadline.start(30) else null;
-    if (self.history_on and (scan.event == .paste or scan.event == .too_large)) return;
+    self.marker_until = if (self.input.pendingOpener()) try Socket.Deadline.start(30) else null;
+    if (self.history_offset != 0 and (scan.event == .paste or scan.event == .too_large)) return;
     switch (scan.event) {
         .none => {},
         .keys => |len| try self.sendKeys(keys[0..len]),
+        .page => |page| try self.navigate(page),
         .too_large => return error.PasteTooLarge,
         .paste => |len| {
             const data = self.control[@sizeOf(Protocol.RequestBytes)..][0..len];
-            @memcpy(data, self.paste.text[0..len]);
+            @memcpy(data, self.input.text[0..len]);
             try self.queueControl(.paste, len);
         },
     }
 }
 
 fn sendKeys(self: *Drive, raw: []const u8) !void {
-    if (self.history_on) {
-        const action = self.history_keys.feed(raw);
-        self.history_key_until = if (self.history_keys.pending()) try Socket.Deadline.start(30) else null;
-        if (action) |intent| try self.navigate(intent);
-        return;
-    }
+    if (self.history_offset != 0) return;
     const filtered = self.escape.filter(raw, self.control[@sizeOf(Protocol.RequestBytes)..]);
     self.detaching = filtered.action == .detach;
-    self.history_open = filtered.action == .history;
-    if (filtered.len != 0) {
-        try self.queueControl(.input, filtered.len);
-    } else if (self.history_open) {
-        self.history_open = false;
-        try self.navigate(.older);
-    }
+    if (filtered.len != 0) try self.queueControl(.input, filtered.len);
 }
 
-fn navigate(self: *Drive, action: HistoryKeys.Action) !void {
-    const offset = self.snapshot_header.history_offset;
+fn navigate(self: *Drive, action: Input.Page) !void {
+    const offset = self.history_offset;
     const step_rows = @max(1, self.snapshot_header.rows -| 1);
     try self.selectHistory(switch (action) {
         .live => 0,
         .older => @min(Protocol.Scrollback.max_lines, offset +| step_rows),
-        .newer => @max(1, offset -| step_rows),
+        .newer => offset -| step_rows,
     });
 }
 
@@ -386,8 +364,7 @@ fn selectHistory(self: *Drive, offset: u16) !void {
     const header_len = @sizeOf(Protocol.RequestBytes);
     std.mem.writeInt(u16, self.control[header_len..][0..2], offset, .big);
     self.history_target = offset != 0;
-    self.history_keys = .{};
-    self.history_key_until = null;
+    self.escape.pending = false;
     self.view_until = try Socket.Deadline.start(turn_ms);
     try self.queueControl(.view, @sizeOf(Protocol.ViewOffset.Bytes));
 }
@@ -454,8 +431,11 @@ fn readSocket(self: *Drive) !void {
                 self.remote_size = .{ .rows = self.snapshot_header.rows, .cols = self.snapshot_header.cols };
             self.attachment = self.snapshot_header.attachment;
             self.revision = self.snapshot_header.revision;
-            self.history_on = self.snapshot_header.history_view;
-            if (self.view_until != null and self.history_on == self.history_target) self.view_until = null;
+            self.history_offset = self.snapshot_header.history_offset;
+            self.can_page_up = !self.snapshot_header.alternate_screen and self.snapshot_header.history_available;
+            if (self.view_until != null and self.control_until == null and
+                ((self.history_offset != 0) == self.history_target or !self.can_page_up))
+                self.view_until = null;
             self.nextFrame();
         },
         .result => {
@@ -467,7 +447,9 @@ fn readSocket(self: *Drive) !void {
                 .invalid_size => return error.InvalidTerminalSize,
                 .paste_disabled => return error.PasteDisabled,
                 .invalid_paste => return error.InvalidPaste,
-                .history_unavailable => return error.HistoryUnavailable,
+                .history_unavailable => if (self.view_until != null) {
+                    self.view_until = null;
+                } else return error.HistoryUnavailable,
                 else => return error.ControlFailed,
             }
             self.control_until = null;
@@ -518,7 +500,7 @@ fn drawScreen(header: Protocol.Header, body: []const u8, clear: bool, previous_c
         }
     }
     try out.writeAll("\x1b[0m");
-    if (header.history_view) {
+    if (header.history_offset != 0) {
         var status: [96]u8 = undefined;
         const text = try std.fmt.bufPrint(&status, "History | {d} rows back | PgUp/PgDn | Esc: live", .{header.history_offset});
         try out.print("\x1b[{d};1H\x1b[K\x1b[7m{s}\x1b[0m", .{ header.rows, text[0..@min(header.cols, text.len)] });

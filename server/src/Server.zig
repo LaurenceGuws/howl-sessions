@@ -294,7 +294,9 @@ pub fn step(self: *Server, timeout_ms: i32, shutdown_fd: ?linux.fd_t) !Turn {
             if (try entry.input.turn(entry.terminal, self.allocator)) |limit|
                 wait_ms = if (wait_ms < 0) limit else @min(wait_ms, limit);
             if (entry.peer) |*peer| {
-                if (peer.history_offset != 0 and entry.terminal.child_exit != null and entry.terminal.output_closed) {
+                if (peer.history_offset != 0 and (entry.terminal.observation().semanticView(peer.history_offset).history_offset == 0 or
+                    (entry.terminal.child_exit != null and entry.terminal.output_closed)))
+                {
                     peer.history_offset = 0;
                     peer.view_changed = true;
                 }
@@ -792,10 +794,11 @@ fn snapshot(self: *Server, terminal: *const Terminal, peer: *const Peer, revisio
         .cols = view.cols,
         .cursor_row = view.cursor_row,
         .cursor_col = view.cursor_col,
-        .cursor_visible = peer.history_offset == 0 and view.cursor_visible,
+        .cursor_visible = view.cursor_visible,
         .cursor_shape = snapshotCursor(view.cursor_shape),
         .cursor_blink = view.cursor_blink,
-        .history_view = peer.history_offset != 0,
+        .alternate_screen = view.is_alternate_screen,
+        .history_available = self.listener.endpoint == .unix and view.history_count != 0,
         .history_offset = @intCast(view.history_offset),
         .length = @intCast(bytes.items.len - @sizeOf(Protocol.HeaderBytes)),
     };
@@ -959,7 +962,10 @@ fn readDrive(self: *Server, entry: *Session.Entry, peer: *Peer) !void {
             peer.drive_receipt_until = try Socket.Deadline.start(turn_ms);
             const result: Protocol.ControlResult = if (peer.kind == .view) view: {
                 if (self.listener.endpoint != .unix) break :view .history_unavailable;
-                peer.history_offset = @min(Protocol.Scrollback.max_lines, std.mem.readInt(u16, buffer[0..2], .big));
+                const offset = @min(Protocol.Scrollback.max_lines, std.mem.readInt(u16, buffer[0..2], .big));
+                const view = entry.terminal.observation().semanticView(offset);
+                if (offset != 0 and view.history_offset == 0) break :view .history_unavailable;
+                peer.history_offset = @intCast(view.history_offset);
                 peer.view_changed = true;
                 break :view .accepted;
             } else if (peer.history_offset != 0)
