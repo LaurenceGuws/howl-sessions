@@ -96,7 +96,8 @@ expose them.
 
 ## Interactive Linux host
 
-Run `hs-tui` to open the unattached picker, even if no server is running.
+Run `hs-tui` to open one full-screen pane with an unattached picker, even
+if no server is running.
 It offers the default local socket and the named entries from the same
 Lua server catalog as `hs`. You can override that file with `--config PATH`.
 Only selecting a server opens a connection. If it is unreachable, choose
@@ -111,11 +112,13 @@ to the default local server and skips the picker.
 Type normally and resize your local window. The virtual terminal uses the
 full local grid up to 16,384 cells and 512 rows or columns. Above that limit
 the attachment ends without stopping the terminal; shrink and reattach.
-Press **Ctrl+]**, then **d**, to detach without ending the shell. The picker
-returns to the selected server; a direct attachment exits. Press
+Press **Ctrl+]**, then **d**, to detach without ending the shell. The pane
+returns to the selected server's picker without leaving the alternate screen;
+a direct attachment exits. Press
 **Ctrl+]** twice to send one literal Ctrl+].
 
-The interactive host requires a foreground TTY. It renders the current grid and cursor in a local alternate screen,
+The interactive host requires a foreground TTY. The workspace owns the alternate screen across attaches and detaches.
+An attachment renders the current grid and cursor there,
 with default, indexed and RGB colours, bold, dim, italic, underline, reverse
 video, and strike. The cursor follows the application’s shape, visibility and
 blink intent; detaching restores the local terminal’s configured cursor style.

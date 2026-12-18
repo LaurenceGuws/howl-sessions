@@ -6,6 +6,7 @@ const Socket = Client.Socket;
 const ServerTarget = @import("server_target");
 const Workspace = @import("Workspace.zig");
 const Attachment = @import("Attachment.zig");
+const Tty = @import("Tty.zig");
 const build_options = @import("build_options");
 const G = cli.Grammar(enum { open });
 
@@ -106,21 +107,16 @@ fn printDiagnostic(init: std.process.Init, message: []const u8) !void {
 fn openWorkspace(init: std.process.Init, direct: ?Choice, config: ?[]const u8, ssh_config: ?[]const u8) !void {
     const term = init.environ_map.get("TERM") orelse return error.TtyRequired;
     if (term.len == 0 or std.mem.eql(u8, term, "dumb")) return error.TtyRequired;
-    const tty = std.posix.openat(std.Io.Dir.cwd().handle, "/dev/tty", .{
-        .ACCMODE = .RDWR,
-        .CLOEXEC = true,
-        .NOCTTY = true,
-    }, 0) catch return error.TtyRequired;
-    defer Socket.close(tty);
-    try Attachment.requireForeground(tty);
+    const tty = try Tty.open();
+    defer tty.deinit();
 
     if (direct) |choice| {
         const deadline = try Socket.Deadline.start(3000);
         var connection = try ServerTarget.Connection.open(init, try ServerTarget.localAddress(init), null, deadline);
         defer connection.close(init.io);
-        return Attachment.run(init.gpa, connection.fd(), choice.session.slice(), choice.terminal);
+        return Attachment.run(init.gpa, &tty, connection.fd(), choice.session.slice(), choice.terminal, .direct);
     }
-    return Workspace.run(init, tty, config, ssh_config);
+    return Workspace.run(init, &tty, config, ssh_config);
 }
 
 test {

@@ -253,7 +253,8 @@ def expect_workspace(tui, env, run, sock, private):
         host.expect(b"2. home")
         host.expect(b"3. offline")
         host.expect(b"Choose a server number")
-        assert b"\x1b[?1049h" not in host.output
+        assert host.output.count(b"\x1b[?1049h") == 1
+        assert b"\x1b[?2004h" not in host.output
         host.send(b"3\n")
         host.expect(b"Server unavailable")
         cursor = len(host.output)
@@ -269,7 +270,7 @@ def expect_workspace(tui, env, run, sock, private):
         host.expect(b"1. picker/1", start=cursor)
         host.expect(b"Choose a terminal number", start=cursor)
         host.send(b"1\n")
-        host.expect(b"\x1b[?1049h")
+        host.expect(b"\x1b[?2004h")
         host.send(b"printf 'PICKER_%s\\n' LIVE\n")
         host.expect(b"PICKER_LIVE")
         cursor = len(host.output)
@@ -278,8 +279,11 @@ def expect_workspace(tui, env, run, sock, private):
         cursor = len(host.output)
         host.send(b"b\n")
         host.expect(b"Choose a server number", start=cursor)
+        assert b"\x1b[?1049l" not in host.output
         host.send(b"q\n")
-        assert host.process.wait(timeout=5) == 0
+        host.leave(0)
+        assert host.output.count(b"\x1b[?1049h") == 1
+        assert host.output.count(b"\x1b[?1049l") == 1
         assert termios.tcgetattr(host.slave) == host.saved
     assert b"PICKER_LIVE" in run("show", "-s", "picker", "-t", "1")
     run("term", "rm", "-s", "picker", "-t", "1")
@@ -299,7 +303,11 @@ def main(server, hs, tui, nvim=None, yazi=None):
             host.send(b"1\n")
             host.expect(b"Server unavailable")
             host.send(b"q\n")
-            assert host.process.wait(timeout=5) == 0
+            host.leave(0)
+        with Host(tui, env) as host:
+            host.expect(b"Choose a server number")
+            host.send(b"\x03")
+            host.leave(130)
         with subprocess.Popen(
             [server, "--terminals", "0", "--", "/usr/bin/bash", "--noprofile", "--norc", "-i"],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -335,7 +343,7 @@ def main(server, hs, tui, nvim=None, yazi=None):
                     host.expect(b"2. work/1")
                     host.expect(b"Choose a terminal number")
                     host.send(b"2\n")
-                    host.expect(b"\x1b[?1049h")
+                    host.expect(b"\x1b[?2004h")
                     host.send(b"printf 'LOCAL_HOST_%s=%s\\n' PID \"$$\"; stty size\n")
                     pid = host.expect(pid_pattern).group(1)
                     host.expect(b"45 213")

@@ -1,22 +1,35 @@
-//! The unattached TUI. The picker owns inventory; a terminal takes over
-//! the foreground TTY only while explicitly attached.
+//! Owns one alternate screen. The pane shows a picker until it borrows a
+//! live attachment, then returns to inventory without leaving the screen.
 const std = @import("std");
 const Client = @import("session_client");
 const ServerTarget = @import("server_target");
 const Attachment = @import("Attachment.zig");
+const Tty = @import("Tty.zig");
 const Socket = Client.Socket;
 const Inventory = Client.Protocol.Inventory;
 const timeout_ms = 3000;
+const enter_workspace = "\x1b[?1049h";
+const leave_workspace = "\x18\x1b[0m\x1b[?1049l\x1b[0 q\x1b[?25h";
+const clear_pane = "\x1b[0m\x1b[H\x1b[2J";
 
 const Choice = struct { session: []const u8, terminal: u64 };
 const Command = union(enum) { quit, blank, invalid, text: []const u8 };
 
-/// Opens with no server connection and may return here after any detach.
-pub fn run(init: std.process.Init, tty: std.os.linux.fd_t, config: ?[]const u8, ssh_config: ?[]const u8) !void {
-    const file: std.Io.File = .{ .handle = tty, .flags = .{ .nonblocking = false } };
-    var buffer: [1024]u8 = undefined;
-    var writer = file.writer(init.io, &buffer);
-    const out = &writer.interface;
+/// Opens a single empty pane before connecting to any server.
+pub fn run(init: std.process.Init, tty: *const Tty, config: ?[]const u8, ssh_config: ?[]const u8) !void {
+    tty.writeScreen(enter_workspace) catch |err| {
+        try tty.writeScreen(leave_workspace);
+        return err;
+    };
+    const outcome = chooseServer(init, tty, config, ssh_config);
+    try tty.writeScreen(leave_workspace);
+    return outcome;
+}
+
+fn chooseServer(init: std.process.Init, tty: *const Tty, config: ?[]const u8, ssh_config: ?[]const u8) !void {
+    var page: std.Io.Writer.Allocating = .init(init.gpa);
+    defer page.deinit();
+    const out = &page.writer;
     const catalog = ServerTarget.load(init, config) catch |err| load: {
         if (err != error.ServerConfigMissing or config != null)
             try out.print("Cannot read server config: {s}. The default local server is still available to select.\n", .{@errorName(err)});
@@ -33,8 +46,8 @@ pub fn run(init: std.process.Init, tty: std.os.linux.fd_t, config: ?[]const u8, 
             try out.writeByte('\n');
         }
         try out.writeAll("Choose a server number (q to quit) > ");
-        try out.flush();
-        const line = switch (try readCommand(init.io, file, &input)) {
+        try showPane(tty, &page);
+        const line = switch (try readCommand(tty, &input)) {
             .quit => return,
             .blank, .invalid => continue,
             .text => |line| line,
@@ -45,11 +58,12 @@ pub fn run(init: std.process.Init, tty: std.os.linux.fd_t, config: ?[]const u8, 
             try out.print("Server unavailable: {s}\n", .{@errorName(err)});
             continue;
         } else catalog.entries()[index - 2].address;
-        if (try browse(init, file, out, address, if (address == .local) null else ssh_config)) return;
+        if (try browse(init, tty, &page, address, if (address == .local) null else ssh_config)) return;
     }
 }
 
-fn browse(init: std.process.Init, tty: std.Io.File, out: *std.Io.Writer, address: ServerTarget.Address, ssh_config: ?[]const u8) !bool {
+fn browse(init: std.process.Init, tty: *const Tty, page: *std.Io.Writer.Allocating, address: ServerTarget.Address, ssh_config: ?[]const u8) !bool {
+    const out = &page.writer;
     var input: [128]u8 = undefined;
     while (true) {
         const body = readInventory(init, address, ssh_config) catch |err| {
@@ -83,9 +97,9 @@ fn browse(init: std.process.Init, tty: std.Io.File, out: *std.Io.Writer, address
         };
         if (can_manage) try out.writeAll("s NAME: new session | t SESSION: new terminal\n");
         try out.writeAll("Choose a terminal number (r refresh, b servers, q quit) > ");
-        try out.flush();
+        try showPane(tty, page);
         while (true) {
-            const line = switch (try readCommand(init.io, tty, &input)) {
+            const line = switch (try readCommand(tty, &input)) {
                 .quit => return true,
                 .blank, .invalid => "",
                 .text => |line| line,
@@ -95,8 +109,7 @@ fn browse(init: std.process.Init, tty: std.Io.File, out: *std.Io.Writer, address
             if (can_manage and line.len > 2 and line[1] == ' ' and (line[0] == 's' or line[0] == 't')) {
                 const session = std.mem.trim(u8, line[2..], " \t");
                 const name = Socket.SessionName.parse(session) catch {
-                    try out.writeAll("Invalid session name. Try again > ");
-                    try out.flush();
+                    try tty.writeScreen("Invalid session name. Try again > ");
                     continue;
                 };
                 const kind: Client.Protocol.Change.Kind = if (line[0] == 's') .session_new else .terminal_new;
@@ -112,25 +125,30 @@ fn browse(init: std.process.Init, tty: std.Io.File, out: *std.Io.Writer, address
             }
             const index = std.fmt.parseUnsigned(usize, line, 10) catch 0;
             if (index != 0 and index <= count) {
-                attach(init, address, ssh_config, choices[index - 1]) catch |err| {
+                attach(init, tty, address, ssh_config, choices[index - 1]) catch |err| {
                     if (err == error.DriveInterrupted) return err;
                     try out.print("Attachment ended: {s}\n", .{Attachment.failureMessage(err)});
                 };
                 break;
             }
-            try out.writeAll("Choose a listed terminal, r, b or q > ");
-            try out.flush();
+            try tty.writeScreen("Choose a listed terminal, r, b or q > ");
         }
     }
 }
 
-fn readCommand(io: std.Io, tty: std.Io.File, input: []u8) !Command {
-    var read = try tty.readStreaming(io, &.{input});
+fn showPane(tty: *const Tty, page: *std.Io.Writer.Allocating) !void {
+    try tty.writeScreen(clear_pane);
+    try tty.writeScreen(page.written());
+    page.clearRetainingCapacity();
+}
+
+fn readCommand(tty: *const Tty, input: []u8) !Command {
+    var read = try tty.readCooked(input);
     if (read == 0) return .quit;
     if (input[read - 1] != '\n') {
         // The controlling TTY is in canonical mode; discard oversized lines.
         while (input[read - 1] != '\n') {
-            read = try tty.readStreaming(io, &.{input});
+            read = try tty.readCooked(input);
             if (read == 0) return .quit;
         }
         return .invalid;
@@ -154,9 +172,9 @@ fn change(init: std.process.Init, address: ServerTarget.Address, ssh_config: ?[]
     return Client.changeOnStream(connection.fd(), request, deadline);
 }
 
-fn attach(init: std.process.Init, address: ServerTarget.Address, ssh_config: ?[]const u8, choice: Choice) !void {
+fn attach(init: std.process.Init, tty: *const Tty, address: ServerTarget.Address, ssh_config: ?[]const u8, choice: Choice) !void {
     const deadline = try Socket.Deadline.start(timeout_ms);
     var connection = try ServerTarget.Connection.open(init, address, ssh_config, deadline);
     defer connection.close(init.io);
-    return Attachment.run(init.gpa, connection.fd(), choice.session, choice.terminal);
+    return Attachment.run(init.gpa, tty, connection.fd(), choice.session, choice.terminal, .pane);
 }

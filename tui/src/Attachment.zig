@@ -6,97 +6,15 @@ const Client = @import("session_client");
 const Socket = Client.Socket;
 const Protocol = Client.Protocol;
 const InputDecoder = @import("InputDecoder.zig");
+const Tty = @import("Tty.zig");
 const input_chunk = 1024;
 const Attachment = @This();
 const turn_ms = 3000;
 const enter_screen = "\x1b[?1049h\x1b[?2004h";
 const leave_screen = "\x18\x1b[?2004l\x1b[0m\x1b[?1049l\x1b[0 q\x1b[?25h";
+const leave_pane = "\x18\x1b[?2004l\x1b[0m\x1b[0 q\x1b[?25h";
 const Receive = enum { tag, snapshot_header, snapshot_body, result };
 const Send = enum { idle, control, seen };
-
-const Tty = struct {
-    saved: linux.termios,
-    signal_fd: linux.fd_t,
-    previous_mask: linux.sigset_t,
-
-    fn open(fd: linux.fd_t) !Tty {
-        var saved: linux.termios = undefined;
-        switch (linux.errno(linux.tcgetattr(fd, &saved))) {
-            .NOTTY => return error.TtyRequired,
-            .SUCCESS => {},
-            else => return error.TtyReadFailed,
-        }
-        try requireForeground(fd);
-
-        var mask = linux.sigemptyset();
-        for ([_]linux.SIG{ .INT, .TERM, .HUP, .QUIT, .PIPE, .TSTP, .TTOU, .TTIN, .WINCH }) |signal| linux.sigaddset(&mask, signal);
-        var previous_mask: linux.sigset_t = undefined;
-        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &previous_mask)) != .SUCCESS)
-            return error.TtySignalFailed;
-        errdefer restoreMask(&previous_mask);
-        const opened = linux.signalfd(-1, &mask, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
-        if (linux.errno(opened) != .SUCCESS) return error.TtySignalFailed;
-        const signal_fd: linux.fd_t = @intCast(opened);
-        errdefer Socket.close(signal_fd);
-
-        var raw = saved;
-        raw.iflag.IGNBRK = false;
-        raw.iflag.BRKINT = false;
-        raw.iflag.PARMRK = false;
-        raw.iflag.ISTRIP = false;
-        raw.iflag.INLCR = false;
-        raw.iflag.IGNCR = false;
-        raw.iflag.ICRNL = false;
-        raw.iflag.IXON = false;
-        raw.iflag.IXOFF = false;
-        raw.lflag.ECHO = false;
-        raw.lflag.ECHONL = false;
-        raw.lflag.ICANON = false;
-        raw.lflag.ISIG = false;
-        raw.lflag.IEXTEN = false;
-        raw.cflag.CSIZE = .CS8;
-        raw.cflag.PARENB = false;
-        raw.cc[@backingInt(linux.V.MIN)] = 1;
-        raw.cc[@backingInt(linux.V.TIME)] = 0;
-        try set(fd, &raw);
-        return .{ .saved = saved, .signal_fd = signal_fd, .previous_mask = previous_mask };
-    }
-
-    fn restore(self: *const Tty, fd: linux.fd_t, discard_input: bool) !void {
-        defer restoreMask(&self.previous_mask);
-        defer Socket.close(self.signal_fd);
-        try setMode(fd, &self.saved, if (discard_input) .FLUSH else .NOW);
-    }
-
-    fn size(fd: linux.fd_t) !?Protocol.Size {
-        var geometry: std.posix.winsize = undefined;
-        while (true) switch (linux.errno(linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&geometry)))) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => return error.TtySizeReadFailed,
-        };
-        if (geometry.row == 0 or geometry.col == 0) return null;
-        if (Protocol.gridCellCount(geometry.row, geometry.col)) |_| {} else |_| return error.LocalViewportTooLarge;
-        return .{ .rows = geometry.row, .cols = geometry.col };
-    }
-
-    fn set(fd: linux.fd_t, attributes: *const linux.termios) !void {
-        return setMode(fd, attributes, .NOW);
-    }
-
-    fn setMode(fd: linux.fd_t, attributes: *const linux.termios, mode: linux.TCSA) !void {
-        while (true) switch (linux.errno(linux.tcsetattr(fd, mode, attributes))) {
-            .SUCCESS => return,
-            .INTR => continue,
-            else => return error.TtyModeFailed,
-        };
-    }
-
-    fn restoreMask(mask: *const linux.sigset_t) void {
-        const result = linux.sigprocmask(linux.SIG.SETMASK, mask, null);
-        std.debug.assert(linux.errno(result) == .SUCCESS);
-    }
-};
 
 const Escape = struct {
     pending: bool = false,
@@ -137,7 +55,8 @@ test "interactive escape spans reads and can send a literal prefix" {
 }
 
 allocator: std.mem.Allocator,
-tty: Tty,
+tty: *const Tty,
+surface: Surface,
 escape: Escape = .{},
 input: InputDecoder = .{},
 marker_until: ?Socket.Deadline = null,
@@ -150,7 +69,6 @@ local_start: usize = 0,
 local_end: usize = 0,
 detaching: bool = false,
 socket: linux.fd_t,
-display: linux.fd_t,
 screen_started: bool = false,
 screen_size: ?Protocol.Size = null,
 screen_cursor: ?u8 = null,
@@ -195,45 +113,44 @@ pub fn failureMessage(err: anyerror) []const u8 {
     };
 }
 
-/// Refuses background jobs instead of changing the shell's terminal state.
-pub fn requireForeground(fd: linux.fd_t) !void {
-    var group: linux.pid_t = undefined;
-    if (linux.errno(linux.tcgetpgrp(fd, &group)) != .SUCCESS or group <= 0 or
-        linux.getpgid(0) != @as(usize, @intCast(group))) return error.TtyNotForeground;
-}
+/// A direct attach owns its alternate screen; a pane borrows the workspace's.
+pub const Surface = enum { direct, pane };
 
-/// Drives one selected terminal through the caller's foreground controlling TTY.
-pub fn run(allocator: std.mem.Allocator, fd: linux.fd_t, session: []const u8, terminal: u64) !void {
-    const display = try std.posix.openat(std.Io.Dir.cwd().handle, "/dev/tty", .{
-        .ACCMODE = .RDWR,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-        .NOCTTY = true,
-    }, 0);
-    defer Socket.close(display);
-    try requireForeground(display);
-    const size = try Tty.size(display);
+/// Drives one terminal without taking ownership of the caller's TTY or socket.
+pub fn run(allocator: std.mem.Allocator, tty: *const Tty, fd: linux.fd_t, session: []const u8, terminal: u64, surface: Surface) !void {
+    const size = try tty.size();
     const deadline = try Socket.Deadline.start(turn_ms);
     try Client.startDrive(fd, session, terminal, deadline);
-    const tty = try Tty.open(display);
-    var attachment: Attachment = .{ .allocator = allocator, .socket = fd, .display = display, .read_until = deadline, .tty = tty, .desired_size = size };
+    try tty.enterRaw();
+    var attachment: Attachment = .{
+        .allocator = allocator,
+        .socket = fd,
+        .read_until = deadline,
+        .tty = tty,
+        .desired_size = size,
+        .surface = surface,
+    };
     defer {
         if (attachment.body) |buffer| allocator.free(buffer);
         if (attachment.output) |buffer| allocator.free(buffer);
     }
-    const result = attachment.pump(display);
-    const screen_result = attachment.leaveScreen();
-    try tty.restore(display, attachment.input.active or attachment.local_start < attachment.local_end);
+    const result = attachment.pump();
+    const screen_result = if (attachment.screen_started)
+        tty.writeScreen(if (surface == .direct) leave_screen else leave_pane)
+    else {};
+    try tty.restoreMode(attachment.input.active or attachment.local_start < attachment.local_end);
     try screen_result;
     try result;
 }
-fn pump(self: *Attachment, fd: linux.fd_t) !void {
+
+fn pump(self: *Attachment) !void {
     while ((self.socket_open or self.output != null) and !(self.detaching and self.control_until == null))
-        try self.step(fd);
+        try self.step();
     if (self.control_until != null) return error.ControlOutcomeUnknown;
 }
 
-fn step(self: *Attachment, input_fd: linux.fd_t) !void {
+fn step(self: *Attachment) !void {
+    const input_fd = self.tty.fd;
     if (self.socket_open and !self.detaching and self.attachment != null and self.control_until == null and self.view_until == null) {
         if (self.desired_size) |size| {
             const previous = self.remote_size.?;
@@ -290,7 +207,7 @@ fn step(self: *Attachment, input_fd: linux.fd_t) !void {
     var fds = [_]linux.pollfd{
         .{ .fd = if (self.socket_open) self.socket else -1, .events = linux.POLL.IN | (if (self.sending != .idle) @as(i16, linux.POLL.OUT) else 0) },
         .{ .fd = if (self.canReadKeys() and self.local_start == self.local_end) input_fd else -1, .events = linux.POLL.IN },
-        .{ .fd = if (self.output != null) self.display else -1, .events = linux.POLL.OUT },
+        .{ .fd = if (self.output != null) self.tty.fd else -1, .events = linux.POLL.OUT },
         .{ .fd = self.tty.signal_fd, .events = linux.POLL.IN },
     };
     switch (linux.errno(linux.poll(&fds, fds.len, timeout))) {
@@ -300,13 +217,11 @@ fn step(self: *Attachment, input_fd: linux.fd_t) !void {
     }
     var resized = false;
     if (fds[3].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
-        var info: linux.signalfd_siginfo = undefined;
-        const bytes = std.mem.asBytes(&info);
-        const count = linux.read(fds[3].fd, bytes.ptr, bytes.len);
-        if (count != bytes.len) return error.TtySignalFailed;
-        if (info.signo != @backingInt(linux.SIG.WINCH))
-            return if (self.control_until != null) error.ControlOutcomeUnknown else error.DriveInterrupted;
-        self.desired_size = try Tty.size(input_fd);
+        self.tty.readSignal() catch |err| {
+            if (err == error.DriveInterrupted and self.control_until != null) return error.ControlOutcomeUnknown;
+            return err;
+        };
+        self.desired_size = try self.tty.size();
         resized = true;
     }
     if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP) != 0) try self.readSocket();
@@ -486,7 +401,7 @@ fn render(self: *Attachment, body: []const u8) !void {
     var storage: std.Io.Writer.Allocating = .init(self.allocator);
     defer storage.deinit();
     const header = self.snapshot_header;
-    if (self.screen_size == null) try storage.writer.writeAll(enter_screen);
+    if (self.screen_size == null) try storage.writer.writeAll(if (self.surface == .direct) enter_screen else "\x1b[?2004h");
     const old = self.screen_size;
     const clear = old == null or old.?.rows != header.rows or old.?.cols != header.cols;
     const cursor = try drawScreen(header, body, clear, self.screen_cursor, &storage.writer);
@@ -555,30 +470,6 @@ fn writeStyle(style: Protocol.Style, out: *std.Io.Writer) !void {
         }
     }
     try out.writeByte('m');
-}
-
-fn leaveScreen(self: *Attachment) !void {
-    if (!self.screen_started) return;
-    const deadline = try Socket.Deadline.start(250);
-    var remaining: []const u8 = leave_screen;
-    while (remaining.len != 0) {
-        const timeout = try deadline.remaining();
-        if (timeout == 0) return error.ScreenRestoreFailed;
-        var fds = [_]linux.pollfd{.{ .fd = self.display, .events = linux.POLL.OUT }};
-        switch (linux.errno(linux.poll(&fds, fds.len, timeout))) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return error.ScreenRestoreFailed,
-        }
-        if (fds[0].revents & linux.POLL.OUT == 0) return error.ScreenRestoreFailed;
-        const count = linux.write(self.display, remaining.ptr, remaining.len);
-        switch (linux.errno(count)) {
-            .AGAIN, .INTR => continue,
-            .SUCCESS => if (count == 0) return error.ScreenRestoreFailed,
-            else => return error.ScreenRestoreFailed,
-        }
-        remaining = remaining[count..];
-    }
 }
 
 test "screen redraw positions the cursor and never publishes malformed text" {
@@ -653,7 +544,7 @@ test "redraw changes cursor shape and blink only when needed, and respects hidde
 fn writeDisplay(self: *Attachment) !void {
     const output = self.output orelse return;
     const tail = output[self.output_sent..];
-    const written = linux.write(self.display, tail.ptr, @min(4096, tail.len));
+    const written = linux.write(self.tty.fd, tail.ptr, @min(4096, tail.len));
     switch (linux.errno(written)) {
         .AGAIN, .INTR => return,
         .SUCCESS => if (written == 0) return error.DisplayClosed,
