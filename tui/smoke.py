@@ -146,6 +146,8 @@ def main(server, hs, tui, nvim=None):
                             (
                                 f"{shlex.quote(nvim)} --clean -n -i NONE"
                                 " -c 'set termguicolors noruler'"
+                                """ -c 'let g:clipboard = "osc52"'"""
+                                " -c 'set clipboard=unnamedplus'"
                                 " -c 'highlight Visual gui=reverse guifg=#123456 guibg=#654321'"
                                 """ -c 'call setline(1, "STYLEUNSAVED")'"""
                                 " -c 'normal! 0v3l'\n"
@@ -162,9 +164,12 @@ def main(server, hs, tui, nvim=None):
                     with Host(tui, env, "-s", "work", "-t", "1") as host:
                         host.expect(styled)
                         host.expect(b"EUNSAVED")
+                        cursor = len(host.output)
+                        host.send(b"ypiAFTER_CLIPBOARD\x1b")
+                        host.expect(b"AFTER_CLIPBOARDSTYLEUNSAVED", start=cursor)
                         host.send(b"\x1dd")
                         host.leave(0)
-                    print("hs-tui: real Neovim Visual styling, resize and unsaved buffer survived detach/rejoin")
+                    print("hs-tui: real Neovim styling, resize, unsaved buffer, and OSC 52 yank/paste passed")
                 assert b"stop accepted" in run("stop")
                 assert service.wait(timeout=5) == 0
             finally:

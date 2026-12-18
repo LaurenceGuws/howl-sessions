@@ -414,3 +414,10 @@ Readline emits BEL when Backspace hits the start of its line. The Sessions
 server consumes the exact bell occurrence and continues processing the PTY;
 there is no sound, client notification, or reply. This policy does not grant
 or acknowledge other host requests. The wire is unchanged.
+
+## Refuse clipboard access without closing a session
+
+A headless Sessions server does not own the local clipboard. Ignore OSC 52
+writes and return an empty response for OSC 52 queries. Refuse Kitty
+clipboard requests through VT's typed refusal, without forwarding requests,
+accessing a clipboard provider, or changing the Sessions wire.

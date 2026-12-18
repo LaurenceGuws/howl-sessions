@@ -354,7 +354,23 @@ fn readOutput(self: *Terminal, hangup: bool) !void {
             switch (head) {
                 // This host has no bell UI. A bell has no PTY reply.
                 .bell => |bell| try self.emulator.consumeConsequence(bell.id),
-                else => return error.UnsupportedHostConsequence,
+                .clipboard => |request| switch (request.protocol) {
+                    // No host clipboard is attached. Drop writes and answer
+                    // reads without exposing any local clipboard content.
+                    .osc52 => {
+                        if (request.kind == .query) {
+                            if (!try self.emulator.replyClipboard(request.generation, ""))
+                                return error.UnexpectedClipboardRequest;
+                        } else {
+                            try self.emulator.consumeConsequence(request.generation);
+                        }
+                    },
+                    .kitty_5522 => try self.emulator.declineKittyClipboard(request.generation),
+                },
+                else => {
+                    std.log.warn("unsupported terminal host request: {s}", .{@tagName(head)});
+                    return error.UnsupportedHostConsequence;
+                },
             }
         }
         if (self.write_closed) try self.retireUndeliverableReplies();
@@ -400,6 +416,22 @@ test "a burst of audible bells does not block later terminal output" {
     try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
     try std.testing.expectEqual(@as(usize, 0), terminal.emulator.replyBytes().len);
     try expectRow(&terminal, 0, "after-bells");
+}
+
+test "clipboard writes never reach a host and reads return no data" {
+    var terminal: Terminal = undefined;
+    try startTestTerminal(&terminal,
+        \\set -eu
+        \\/usr/bin/stty raw -echo
+        \\printf '\033]52;c;U0VDUkVU\a\033]52;c;?\a'
+        \\reply=$(/usr/bin/dd bs=1 count=9 status=none)
+        \\[[ $reply == $'\033]52;c;\033\\' ]] || exit 92
+        \\printf 'after-clipboard'
+    );
+    defer terminal.deinit();
+    try std.testing.expectEqual(ChildExit{ .code = 0 }, try terminal.runUntilExit(test_timeout_ms));
+    try std.testing.expectEqual(@as(u16, 0), terminal.emulator.consequenceCount());
+    try expectRow(&terminal, 0, "after-clipboard");
 }
 
 test "a real child receives older reply, local input and newer reply in order at its new size" {
